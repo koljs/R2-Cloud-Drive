@@ -1893,6 +1893,29 @@ function renameSelected() {
 }
 
 // ── Download Selected ──
+function batchDownloadForm(names) {
+  const form = document.createElement('form');
+  form.method = 'POST';
+  form.action = '/api/batch-download';
+  form.style.display = 'none';
+  const zipName = String(currentPath || '').split('/').filter(Boolean).pop() || 'download';
+  const nameInput = document.createElement('input');
+  nameInput.type = 'hidden';
+  nameInput.name = 'name';
+  nameInput.value = zipName;
+  form.appendChild(nameInput);
+  names.forEach(name => {
+    const input = document.createElement('input');
+    input.type = 'hidden';
+    input.name = 'paths';
+    input.value = currentPath ? currentPath + '/' + name : name;
+    form.appendChild(input);
+  });
+  document.body.appendChild(form);
+  form.submit();
+  setTimeout(() => form.remove(), 60000);
+}
+
 function downloadSelected() {
   if (!selectedFiles.size) { showSnackbar('请先选择要下载的文件'); return; }
   const names = [...selectedFiles];
@@ -1900,10 +1923,8 @@ function downloadSelected() {
     const path = currentPath ? currentPath + '/' + names[0] : names[0];
     startDownload(path, getFileSizeByName(names[0]));
   } else {
-    names.forEach(name => {
-      const path = currentPath ? currentPath + '/' + name : name;
-      startDownload(path, getFileSizeByName(name));
-    });
+    // 批量下载：交给服务端打包成 ZIP（浏览器会拦截同一手势下的多次 window.open）
+    batchDownloadForm(names);
   }
 }
 
@@ -2459,15 +2480,17 @@ async function loadSharesForTarget(path, highlightId = '') {
   if (list) list.innerHTML = '<div class="share-record-empty">正在加载分享记录...</div>';
   try {
     const res = await fetch('/api/shares?path=' + encodeURIComponent(shareManagerMode ? '' : (path || '')));
+    if (res.status === 401) throw new Error('登录已过期，请刷新页面重新登录');
     const data = await res.json().catch(() => ({}));
     if (sequence !== shareLoadSequence) return;
-    if (!res.ok) throw new Error(data.error || 'load shares failed');
+    if (!res.ok) throw new Error(data.error || ('服务器错误（HTTP ' + res.status + '）'));
     shareRecordsCache = Array.isArray(data.shares) ? data.shares : [];
     if (highlightId) editShareRecord(highlightId);
     else renderShareRecords(shareRecordsCache);
   } catch (err) {
     if (sequence !== shareLoadSequence) return;
-    if (list) list.innerHTML = '<div class="share-record-empty">分享记录加载失败</div>';
+    const reason = err?.message || '网络错误';
+    if (list) list.innerHTML = '<div class="share-record-empty">分享记录加载失败：' + escapeHtml(reason) + '</div>';
   }
 }
 function copyShareRecordLink(id) {
@@ -6468,6 +6491,216 @@ async function storedVirtualFileResponse(request, R2, path, env, options = {}) {
   });
 }
 
+// ── Streaming ZIP (STORE mode) for folder / batch download ──
+const ZIP_CRC_TABLE = (() => {
+  const table = new Int32Array(256);
+  for (let n = 0; n < 256; n++) {
+    let c = n;
+    for (let k = 0; k < 8; k++) c = (c & 1) ? (0xEDB88320 ^ (c >>> 1)) : (c >>> 1);
+    table[n] = c;
+  }
+  return table;
+})();
+
+function crc32Push(crc, bytes) {
+  let c = crc;
+  for (let i = 0; i < bytes.length; i++) {
+    c = (c >>> 8) ^ ZIP_CRC_TABLE[(c ^ bytes[i]) & 0xFF];
+  }
+  return c;
+}
+
+function zipDosDateTime(date = new Date()) {
+  const time = ((date.getHours() & 31) << 11) | ((date.getMinutes() & 63) << 5) | ((Math.floor(date.getSeconds() / 2)) & 31);
+  const d = (((date.getFullYear() - 1980) & 127) << 9) | (((date.getMonth() + 1) & 15) << 5) | (date.getDate() & 31);
+  return { time, date: d };
+}
+
+const MAX_ZIP_FILES = 1000;
+
+function openVirtualFileContent(env, R2, entry) {
+  return (async () => {
+    const meta = await R2.head(entry.storageKey);
+    if (!meta) throw new Error('文件不存在：' + (entry.name || entry.path));
+    if (hasManifestMetadata(meta)) {
+      const obj = await R2.get(entry.storageKey);
+      const manifest = await readManifestObject(obj);
+      if (isManifestFile(manifest)) {
+        return { stream: await streamManifestFile(manifest, env, R2), size: manifestSize(manifest) };
+      }
+    }
+    const obj = await R2.get(entry.storageKey);
+    if (!obj) throw new Error('文件不存在：' + (entry.name || entry.path));
+    return { stream: obj.body, size: meta.size };
+  })();
+}
+
+function collectZipEntries(env, paths) {
+  return (async () => {
+    const entries = [];
+    const usedNames = new Set();
+    const uniqueName = base => {
+      let name = base || 'item';
+      let i = 1;
+      while (usedNames.has(name.toLowerCase())) name = base + '(' + (i++) + ')';
+      usedNames.add(name.toLowerCase());
+      return name;
+    };
+    let fileCount = 0;
+    for (const rawPath of paths) {
+      const clean = assertVirtualPath(String(rawPath || ''));
+      const file = await getFileEntry(env, clean);
+      if (file) {
+        if (++fileCount > MAX_ZIP_FILES) throw new Error('打包文件数超过上限（' + MAX_ZIP_FILES + '）');
+        entries.push({ name: uniqueName(virtualPathName(clean)), entry: file });
+        continue;
+      }
+      const folder = await getFolderEntry(env, clean);
+      if (!folder && !(clean === '')) throw new Error('路径不存在：' + clean);
+      const rootName = uniqueName(virtualPathName(clean) || 'folder');
+      const files = await listAllFileEntries(env, clean);
+      if (fileCount + files.length > MAX_ZIP_FILES) throw new Error('打包文件数超过上限（' + MAX_ZIP_FILES + '）');
+      fileCount += files.length;
+      if (!files.length) {
+        entries.push({ name: rootName + '/', dirOnly: true });
+        continue;
+      }
+      // 保留目录结构（含空文件夹）
+      const childFolders = await listFolderPaths(env, clean);
+      for (const child of childFolders) {
+        const rel = child.startsWith(clean + '/') ? child.slice(clean.length + 1) : virtualPathName(child);
+        entries.push({ name: rootName + '/' + rel + '/', dirOnly: true });
+      }
+      for (const f of files) {
+        const rel = f.path.startsWith(clean + '/') ? f.path.slice(clean.length + 1) : (f.name || virtualPathName(f.path));
+        entries.push({ name: rootName + '/' + rel, entry: f });
+      }
+    }
+    return entries;
+  })();
+}
+
+function zipReadableStream(entries, env, R2) {
+  const encoder = new TextEncoder();
+  async function* generate() {
+    const central = [];
+    let offset = 0;
+    const { time: dosTime, date: dosDate } = zipDosDateTime(new Date());
+    for (const item of entries) {
+      const nameBytes = encoder.encode(item.name);
+      const isDir = !!item.dirOnly;
+      const localOffset = offset;
+      const localHeader = new Uint8Array(30 + nameBytes.length);
+      const lv = new DataView(localHeader.buffer);
+      lv.setUint32(0, 0x04034b50, true);
+      lv.setUint16(4, 20, true);
+      lv.setUint16(6, isDir ? 0x800 : 0x808, true); // bit11 UTF-8, bit3 data descriptor
+      lv.setUint16(8, 0, true); // STORE
+      lv.setUint16(10, dosTime, true);
+      lv.setUint16(12, dosDate, true);
+      lv.setUint16(26, nameBytes.length, true);
+      localHeader.set(nameBytes, 30);
+      yield localHeader;
+      offset += localHeader.length;
+
+      if (isDir) {
+        central.push({ nameBytes, crc: 0, size: 0, dosTime, dosDate, offset: localOffset, isDir: true });
+        continue;
+      }
+
+      let crcState = 0xFFFFFFFF;
+      let bytesWritten = 0;
+      const { stream } = await openVirtualFileContent(env, R2, item.entry);
+      const reader = stream.getReader();
+      try {
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (value && value.length) {
+            crcState = crc32Push(crcState, value);
+            bytesWritten += value.length;
+            yield value;
+          }
+        }
+      } finally {
+        try { reader.releaseLock(); } catch (_) {}
+      }
+      const crc = (crcState ^ 0xFFFFFFFF) >>> 0;
+      const descriptor = new Uint8Array(16);
+      const dv = new DataView(descriptor.buffer);
+      dv.setUint32(0, 0x08074b50, true);
+      dv.setUint32(4, crc, true);
+      dv.setUint32(8, bytesWritten, true);
+      dv.setUint32(12, bytesWritten, true);
+      yield descriptor;
+      offset += bytesWritten + 16;
+      central.push({ nameBytes, crc, size: bytesWritten, dosTime, dosDate, offset: localOffset, isDir: false });
+    }
+
+    const cdStart = offset;
+    let cdSize = 0;
+    for (const c of central) {
+      const rec = new Uint8Array(46 + c.nameBytes.length);
+      const rv = new DataView(rec.buffer);
+      rv.setUint32(0, 0x02014b50, true);
+      rv.setUint16(4, 20, true);
+      rv.setUint16(6, 20, true);
+      rv.setUint16(8, c.isDir ? 0x800 : 0x808, true);
+      rv.setUint16(10, 0, true);
+      rv.setUint16(12, c.dosTime ?? 0, true);
+      rv.setUint16(14, c.dosDate ?? 0, true);
+      rv.setUint32(16, c.crc, true);
+      rv.setUint32(20, c.size, true);
+      rv.setUint32(24, c.size, true);
+      rv.setUint16(28, c.nameBytes.length, true);
+      rv.setUint32(38, c.isDir ? 0x10 : 0x20, true);
+      rv.setUint32(42, c.offset, true);
+      rec.set(c.nameBytes, 46);
+      yield rec;
+      cdSize += rec.length;
+    }
+
+    const eocd = new Uint8Array(22);
+    const ev = new DataView(eocd.buffer);
+    ev.setUint32(0, 0x06054b50, true);
+    ev.setUint16(8, central.length, true);
+    ev.setUint16(10, central.length, true);
+    ev.setUint32(12, cdSize, true);
+    ev.setUint32(16, cdStart, true);
+    yield eocd;
+  }
+
+  const gen = generate();
+  return new ReadableStream({
+    async pull(controller) {
+      try {
+        const { value, done } = await gen.next();
+        if (done) controller.close();
+        else controller.enqueue(value);
+      } catch (err) {
+        controller.error(err);
+      }
+    },
+    cancel() {
+      try { gen.return(undefined); } catch (_) {}
+    }
+  });
+}
+
+async function zipDownloadResponse(env, R2, paths, zipName = 'download.zip') {
+  const entries = await collectZipEntries(env, paths);
+  const safeName = String(zipName || 'download').replace(/[\\/:*?"<>|]/g, '_');
+  const stream = zipReadableStream(entries, env, R2);
+  return new Response(stream, {
+    headers: {
+      'Content-Type': 'application/zip',
+      'Content-Disposition': `attachment; filename*=UTF-8''${encodeURIComponent(safeName.endsWith('.zip') ? safeName : safeName + '.zip')}`,
+      'Cache-Control': 'no-store',
+      'X-Content-Type-Options': 'nosniff'
+    }
+  });
+}
+
 function isEditableTextFile(path = '') {
   const name = virtualPathName(path).toLowerCase();
   const ext = name.includes('.') ? name.split('.').pop() : name;
@@ -7102,8 +7335,13 @@ export default {
     }
 
     if (path === '/api/shares' && request.method === 'GET') {
-      const shares = await listShares(env, url.searchParams.get('path') || '');
-      return jsonResponse({ shares: shares.map(publicShare).filter(Boolean) });
+      try {
+        const shares = await listShares(env, url.searchParams.get('path') || '');
+        return jsonResponse({ shares: shares.map(publicShare).filter(Boolean) });
+      } catch (err) {
+        console.error('list shares failed:', err);
+        return jsonResponse({ ok: false, error: err?.message || 'list shares failed' }, 500);
+      }
     }
 
     if (path === '/api/shares/refresh' && request.method === 'POST') {
@@ -7326,7 +7564,25 @@ export default {
     if (path === '/api/download') {
       const filePath = url.searchParams.get('path');
       if (!filePath) return new Response('Missing path', { status: 400 });
+      const clean = assertVirtualPath(filePath);
+      if (await getFolderEntry(env, clean)) {
+        // Folder download: stream as ZIP archive
+        return zipDownloadResponse(env, R2, [clean], virtualPathName(clean) || 'folder');
+      }
       return storedVirtualFileResponse(request, R2, filePath, env);
+    }
+
+    // Batch download (multi-selection): POST form-urlencoded `paths` (repeatable), streamed as ZIP
+    if (path === '/api/batch-download' && request.method === 'POST') {
+      const form = await request.formData().catch(() => null);
+      const paths = form ? form.getAll('paths').map(item => String(item)).filter(Boolean) : [];
+      if (!paths.length) return jsonResponse({ ok: false, error: 'no paths provided' }, 400);
+      const zipName = (form.get('name') || 'download').toString() || 'download';
+      try {
+        return await zipDownloadResponse(env, R2, paths, zipName);
+      } catch (err) {
+        return jsonResponse({ ok: false, error: err?.message || 'batch download failed' }, 400);
+      }
     }
 
     // Upload file
