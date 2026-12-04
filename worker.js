@@ -3168,8 +3168,81 @@ function applyUiTheme(theme) {
 function openSettings() {
   document.getElementById('settingsModal')?.classList.add('open');
   refreshBgPreview();
+  fillAgentPrompt();
+  loadAgentKeys();
 }
 function closeSettings() { document.getElementById('settingsModal')?.classList.remove('open'); }
+
+// ── API 密钥（Agent 接入）──
+let agentKeysCache = [];
+async function loadAgentKeys() {
+  const list = document.getElementById('agentKeyList');
+  if (!list) return;
+  try {
+    const res = await fetch('/api/agent-keys');
+    const data = await res.json();
+    agentKeysCache = Array.isArray(data.keys) ? data.keys : [];
+    renderAgentKeys();
+  } catch (err) {
+    list.innerHTML = '<div class="share-record-empty">密钥列表加载失败</div>';
+  }
+}
+function renderAgentKeys() {
+  const list = document.getElementById('agentKeyList');
+  if (!list) return;
+  if (!agentKeysCache.length) {
+    list.innerHTML = '<div class="share-record-empty">还没有 API 密钥，创建一枚给 AI 助手使用</div>';
+    return;
+  }
+  list.innerHTML = agentKeysCache.map(k => {
+    const status = k.revoked ? '<span style="color:var(--error,#B3261E)">已吊销</span>' : '<span style="color:var(--primary)">有效</span>';
+    const lastUsed = k.lastUsedAt ? new Date(k.lastUsedAt).toLocaleString('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' }) : '从未使用';
+    const btn = k.revoked ? '' : '<button class="btn-outlined" onclick="revokeAgentKey(\'' + escapeHtml(k.id) + '\')">吊销</button>';
+    return '<div style="display:flex;align-items:center;gap:8px;padding:6px 0;border-bottom:1px solid var(--outline-variant,rgba(128,128,128,.2))">'
+      + '<div style="flex:1;min-width:0"><div>' + escapeHtml(k.name) + ' <span style="opacity:.6;font-family:monospace;font-size:11px">' + escapeHtml(k.prefix) + '…</span></div>'
+      + '<div style="font-size:11px;opacity:.6">' + status + ' · 最后使用：' + lastUsed + '</div></div>'
+      + btn + '</div>';
+  }).join('');
+}
+async function createAgentKey() {
+  const input = document.getElementById('agentKeyName');
+  const name = input ? input.value.trim() : '';
+  try {
+    const res = await fetch('/api/agent-keys', { method: 'POST', headers: jsonHeaders(), body: JSON.stringify({ name: name }) });
+    const data = await res.json();
+    if (!res.ok || !data.key) { showSnackbar('创建失败：' + (data.error || '未知错误')); return; }
+    if (input) input.value = '';
+    const wrap = document.getElementById('agentKeyNewWrap');
+    const value = document.getElementById('agentKeyNewValue');
+    if (wrap && value) { value.textContent = data.key; wrap.style.display = ''; }
+    showSnackbar('密钥已创建，请立即复制保存（仅显示一次）');
+    await loadAgentKeys();
+  } catch (err) { showSnackbar('创建失败：' + (err.message || '网络错误')); }
+}
+async function copyAgentKeyOnce() {
+  const value = document.getElementById('agentKeyNewValue')?.textContent || '';
+  if (!value) return;
+  try { await navigator.clipboard.writeText(value); showSnackbar('密钥已复制'); }
+  catch (_) { window.prompt('请手动复制密钥', value); }
+}
+async function revokeAgentKey(id) {
+  if (!window.confirm('确定吊销该密钥？使用它的 AI Agent 将立即失去访问权限。')) return;
+  try {
+    await fetch('/api/agent-keys?id=' + encodeURIComponent(id), { method: 'DELETE', headers: CSRF_HEADER });
+    showSnackbar('密钥已吊销');
+    await loadAgentKeys();
+  } catch (err) { showSnackbar('吊销失败：' + (err.message || '网络错误')); }
+}
+function fillAgentPrompt() {
+  const box = document.getElementById('agentPromptBox');
+  if (box) box.textContent = '安装 R2 云盘 Skill，用我提供的 API Key 连接我的云盘。技能地址：' + location.origin + '/skill.zip';
+}
+async function copyAgentPrompt() {
+  const text = document.getElementById('agentPromptBox')?.textContent || '';
+  if (!text) return;
+  try { await navigator.clipboard.writeText(text); showSnackbar('话术已复制'); }
+  catch (_) { window.prompt('请手动复制话术', text); }
+}
 async function saveUiTheme(theme) {
   applyUiTheme(theme);
   try {
@@ -4354,6 +4427,21 @@ function renderDrivePage(folders, files, currentPath, siteTitle, cloudIconUrl = 
         <button class="btn-outlined" onclick="clearDriveBackground()"><span class="material-icons-round">hide_image</span> 清除壁纸</button>
       </div>
       <div class="share-hint">图片会保存到当前 R2 桶，最大 8MB。建议使用 16:9 横图。</div>
+      <div style="border-top:1px solid var(--outline-variant,rgba(128,128,128,.25));margin:18px 0 14px"></div>
+      <label class="field-label"><span class="material-icons-round" style="font-size:16px;vertical-align:-3px">key</span> API 密钥（AI Agent 接入）</label>
+      <div id="agentKeyList" style="max-height:180px;overflow:auto;margin-bottom:10px"></div>
+      <div class="settings-actions">
+        <input class="text-field" id="agentKeyName" type="text" placeholder="密钥名称（如：工作助手）" style="flex:1;min-width:0">
+        <button class="btn-outlined" onclick="createAgentKey()"><span class="material-icons-round">add</span> 创建</button>
+      </div>
+      <div id="agentKeyNewWrap" style="display:none;margin-top:10px;padding:10px;border:1px solid var(--outline-variant,rgba(128,128,128,.3));border-radius:8px">
+        <div class="share-hint" style="margin-bottom:6px">⚠️ 密钥仅显示一次，请立即复制保存：</div>
+        <div id="agentKeyNewValue" style="word-break:break-all;user-select:all;font-family:monospace;font-size:12px;padding:6px;background:var(--surface-variant,rgba(128,128,128,.1));border-radius:6px"></div>
+        <button class="btn-outlined" style="margin-top:8px" onclick="copyAgentKeyOnce()"><span class="material-icons-round">content_copy</span> 复制密钥</button>
+      </div>
+      <div class="share-hint" style="margin-top:14px">让 AI 助手（如 WorkBuddy）接入云盘：创建一枚密钥，然后把下面的话术和密钥一起发给它。</div>
+      <div id="agentPromptBox" style="word-break:break-all;font-size:12px;white-space:pre-wrap;padding:8px;background:var(--surface-variant,rgba(128,128,128,.1));border-radius:6px;max-height:110px;overflow:auto"></div>
+      <button class="btn-outlined" style="margin-top:8px" onclick="copyAgentPrompt()"><span class="material-icons-round">content_copy</span> 复制接入话术</button>
     </div>
     <div class="modal-footer">
       <button class="btn-outlined" onclick="closeSettings()">关闭</button>
@@ -5068,6 +5156,72 @@ async function listShares(env, filterPath = '') {
   return shares
     .filter(share => !cleanFilter || share.path === cleanFilter)
     .sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || '')));
+}
+
+// ── Agent API Keys（AI Agent 接入）──
+const AGENT_KEY_PREFIX = 'r2drive:agentkey:';
+
+function agentKeyPublic(record) {
+  return {
+    id: record.id,
+    name: record.name,
+    prefix: record.prefix,
+    createdAt: record.createdAt || '',
+    lastUsedAt: record.lastUsedAt || null,
+    revoked: !!record.revoked
+  };
+}
+
+async function listAgentKeys(env) {
+  const keys = await kvListKeys(env, AGENT_KEY_PREFIX);
+  const records = (await Promise.all(keys.map(key => kvGetJson(env, key)))).filter(Boolean);
+  return records.sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || ''))).map(agentKeyPublic);
+}
+
+async function createAgentKey(env, name) {
+  const bytes = new Uint8Array(24);
+  crypto.getRandomValues(bytes);
+  const rawKey = 'rcd_' + Array.from(bytes, b => b.toString(16).padStart(2, '0')).join('');
+  const record = {
+    id: 'ak-' + crypto.randomUUID(),
+    name: String(name || '').trim().slice(0, 40) || 'Agent Key',
+    hash: await sha256Hex(rawKey),
+    prefix: rawKey.slice(0, 12),
+    createdAt: new Date().toISOString(),
+    lastUsedAt: null,
+    revoked: false
+  };
+  await kvPutJson(env, AGENT_KEY_PREFIX + record.id, record);
+  return { record, rawKey };
+}
+
+async function revokeAgentKey(env, id) {
+  const key = AGENT_KEY_PREFIX + String(id || '');
+  const record = await kvGetJson(env, key);
+  if (!record) return false;
+  record.revoked = true;
+  await kvPutJson(env, key, record);
+  return true;
+}
+
+async function authenticateAgentKey(request, env) {
+  let presented = String(request.headers.get('X-API-Key') || '').trim();
+  if (!presented) {
+    const auth = String(request.headers.get('Authorization') || '');
+    if (auth.startsWith('Bearer ')) presented = auth.slice(7).trim();
+  }
+  if (!presented) return null;
+  const hash = await sha256Hex(presented);
+  const keys = await kvListKeys(env, AGENT_KEY_PREFIX);
+  for (const k of keys) {
+    const record = await kvGetJson(env, k);
+    if (record && !record.revoked && record.hash === hash) {
+      record.lastUsedAt = new Date().toISOString();
+      try { await kvPutJson(env, k, record); } catch (_) {}
+      return record;
+    }
+  }
+  return null;
 }
 
 async function getShareTargetType(env, path) {
@@ -6525,6 +6679,127 @@ function zipDosDateTime(date = new Date()) {
   return { time, date: d };
 }
 
+function buildAgentSkillMarkdown(origin) {
+  return [
+    '---',
+    'name: r2-cloud-drive',
+    'description: 管理用户的 R2 云盘文件。支持列出目录、递归查看文件树、上传、下载、重命名/移动、创建文件夹、删除文件或文件夹。适用于文件整理、归档、批量清理、备份汇总等任务。所有接口通过 X-API-Key 请求头认证。',
+    '---',
+    '',
+    '# R2 云盘 Agent 接入',
+    '',
+    '## 连接信息',
+    '',
+    '- API 地址（Base URL）：' + origin,
+    '- 认证方式：所有 /api/v1/* 请求必须携带请求头 `X-API-Key: <用户的 API Key>`（也接受 `Authorization: Bearer <key>`）',
+    '- API Key 由用户在云盘"界面设置 → API 密钥"中创建后提供给你（通常已在对话中给出）。若还没有，请提示用户去创建并向你提供。',
+    '',
+    '## 接口列表',
+    '',
+    '| 方法 | 路径 | 说明 |',
+    '|---|---|---|',
+    '| GET | /api/v1/list?path= | 列出某目录的单层内容（folders + files） |',
+    '| GET | /api/v1/tree?path=&limit=500 | 递归列出目录下所有文件（含完整路径与大小），整理文件前先用它摸清结构 |',
+    '| GET | /api/v1/download?path= | 下载文件；如果路径是文件夹则返回 ZIP 压缩包 |',
+    '| PUT | /api/v1/upload?path= | 上传文件，请求体为原始文件字节流 |',
+    '| POST | /api/v1/mkdir | 创建文件夹，JSON 请求体 {"path": "/新目录"} |',
+    '| POST | /api/v1/rename | 重命名或移动，JSON 请求体 {"from": "/旧路径", "to": "/新路径"} |',
+    '| DELETE | /api/v1/delete?path= | 删除文件或文件夹（文件夹递归删除，不可恢复） |',
+    '| POST | /api/v1/delete-batch | 批量删除，JSON 请求体 {"paths": ["/a", "/b"]} |',
+    '',
+    '## 使用示例',
+    '',
+    '```bash',
+    '# 列出根目录',
+    'curl -H "X-API-Key: <KEY>" "' + origin + '/api/v1/list?path="',
+    '',
+    '# 递归查看 /docs 下所有文件',
+    'curl -H "X-API-Key: <KEY>" "' + origin + '/api/v1/tree?path=/docs"',
+    '',
+    '# 下载文件',
+    'curl -H "X-API-Key: <KEY>" -o readme.txt "' + origin + '/api/v1/download?path=/docs/readme.txt"',
+    '',
+    '# 上传文件',
+    'curl -X PUT -H "X-API-Key: <KEY>" --data-binary @local.txt "' + origin + '/api/v1/upload?path=/backup/local.txt"',
+    '',
+    '# 重命名（也可用于移动）',
+    'curl -X POST -H "X-API-Key: <KEY>" -H "Content-Type: application/json" \\',
+    '  -d \'{"from":"/draft.txt","to":"/archive/2026/draft.txt"}\' "' + origin + '/api/v1/rename"',
+    '',
+    '# 删除文件',
+    'curl -X DELETE -H "X-API-Key: <KEY>" "' + origin + '/api/v1/delete?path=/tmp/old.txt"',
+    '```',
+    '',
+    '## 工作规范',
+    '',
+    '1. 整理文件前先用 tree 接口获取完整文件清单，向用户汇报现状并确认整理方案后再执行删除/移动操作。',
+    '2. 删除操作不可恢复，执行删除前必须逐项列出待删路径并征得用户确认。',
+    '3. 路径均为以 / 开头的虚拟路径，根目录用空字符串表示。',
+    '4. 接口统一返回 JSON：成功 {ok:true,...}，失败 {ok:false,error:"..."}（HTTP 4xx/5xx）。',
+    '5. 大文件（接近或超过 100MB）请优先使用下载直链方式处理，或提示用户走网页端。',
+    ''
+  ].join('\n');
+}
+
+function buildSkillZipResponse(origin) {
+  const encoder = new TextEncoder();
+  const data = encoder.encode(buildAgentSkillMarkdown(origin));
+  const nameBytes = encoder.encode('SKILL.md');
+  const now = new Date();
+  const dosTime = ((now.getHours() & 31) << 11) | ((now.getMinutes() & 63) << 5) | ((now.getSeconds() >> 1) & 31);
+  const dosDate = (((now.getFullYear() - 1980) & 127) << 9) | (((now.getMonth() + 1) & 15) << 5) | (now.getDate() & 31);
+  const crc = (crc32Push(0xFFFFFFFF, data) ^ 0xFFFFFFFF) >>> 0;
+
+  const local = new Uint8Array(30 + nameBytes.length + data.length);
+  const lv = new DataView(local.buffer);
+  lv.setUint32(0, 0x04034b50, true);
+  lv.setUint16(4, 20, true);
+  lv.setUint16(6, 0x800, true); // UTF-8 文件名
+  lv.setUint16(8, 0, true);     // STORE
+  lv.setUint16(10, dosTime, true);
+  lv.setUint16(12, dosDate, true);
+  lv.setUint32(14, crc, true);
+  lv.setUint32(18, data.length, true);
+  lv.setUint32(22, data.length, true);
+  lv.setUint16(26, nameBytes.length, true);
+  local.set(nameBytes, 30);
+  local.set(data, 30 + nameBytes.length);
+
+  const central = new Uint8Array(46 + nameBytes.length);
+  const cv = new DataView(central.buffer);
+  cv.setUint32(0, 0x02014b50, true);
+  cv.setUint16(4, 20, true);
+  cv.setUint16(6, 20, true);
+  cv.setUint16(8, 0x800, true);
+  cv.setUint16(12, dosTime, true);
+  cv.setUint16(14, dosDate, true);
+  cv.setUint32(16, crc, true);
+  cv.setUint32(20, data.length, true);
+  cv.setUint32(24, data.length, true);
+  cv.setUint16(28, nameBytes.length, true);
+  cv.setUint32(42, 0, true); // local header offset
+  central.set(nameBytes, 46);
+
+  const eocd = new Uint8Array(22);
+  const ev = new DataView(eocd.buffer);
+  ev.setUint32(0, 0x06054b50, true);
+  ev.setUint16(8, 1, true);
+  ev.setUint16(10, 1, true);
+  ev.setUint32(12, central.length, true);
+  ev.setUint32(16, local.length, true);
+
+  const out = new Uint8Array(local.length + central.length + eocd.length);
+  out.set(local, 0);
+  out.set(central, local.length);
+  out.set(eocd, local.length + central.length);
+  return new Response(out, {
+    headers: {
+      'Content-Type': 'application/zip',
+      'Content-Disposition': 'attachment; filename="r2-cloud-drive-skill.zip"'
+    }
+  });
+}
+
 const MAX_ZIP_FILES = 1000;
 
 function openVirtualFileContent(env, R2, entry) {
@@ -7207,6 +7482,88 @@ export default {
       });
     }
 
+    // ── Agent Skill download（公开，内容不含任何密钥）──
+    if (path === '/skill.zip') {
+      return buildSkillZipResponse(url.origin);
+    }
+
+    // ── Agent API v1（X-API-Key 认证）──
+    if (path.startsWith('/api/v1/')) {
+      if (!await authenticateAgentKey(request, env)) {
+        return jsonResponse({ ok: false, error: 'invalid or missing API key. Use header: X-API-Key: <key>（在云盘"界面设置 → API 密钥"中创建）' }, 401);
+      }
+      if (path === '/api/v1/list') {
+        const p = url.searchParams.get('path') || '';
+        const { folders, files } = await listDirectory(env, p);
+        return jsonResponse({ ok: true, path: p || '/', folders, files });
+      }
+      if (path === '/api/v1/tree') {
+        const p = url.searchParams.get('path') || '';
+        const limit = Math.min(Math.max(Number(url.searchParams.get('limit')) || 500, 1), 2000);
+        const entries = await listAllFileEntries(env, p);
+        return jsonResponse({
+          ok: true,
+          path: p || '/',
+          total: entries.length,
+          truncated: entries.length > limit,
+          files: entries.slice(0, limit).map(e => ({ path: e.path, name: e.name, size: e.size, uploaded: e.uploaded || null }))
+        });
+      }
+      if (path === '/api/v1/download') {
+        const p = url.searchParams.get('path');
+        if (!p) return jsonResponse({ ok: false, error: 'missing path' }, 400);
+        const clean = assertVirtualPath(p);
+        if (await getFolderEntry(env, clean)) {
+          return zipDownloadResponse(env, R2, [clean], virtualPathName(clean) || 'folder');
+        }
+        return storedVirtualFileResponse(request, R2, p, env);
+      }
+      if (path === '/api/v1/upload' && request.method === 'PUT') {
+        const p = url.searchParams.get('path');
+        if (!p) return jsonResponse({ ok: false, error: 'missing path' }, 400);
+        const cleanPath = assertVirtualPath(p);
+        const mime = getMimeType(p);
+        const storageKey = await createStorageKeyForPath(env, R2, cleanPath, 'file');
+        const object = await R2.put(storageKey, request.body, { httpMetadata: { contentType: mime } });
+        await replaceFileEntry(env, R2, fileEntryFromR2Meta(cleanPath, storageKey, object, {
+          contentType: mime,
+          storageType: 'r2'
+        }));
+        return jsonResponse({ ok: true, path: cleanPath });
+      }
+      if (path === '/api/v1/mkdir' && request.method === 'POST') {
+        const body = await request.json().catch(() => ({}));
+        if (!body.path) return jsonResponse({ ok: false, error: 'missing path' }, 400);
+        await putFolderEntry(env, body.path);
+        return jsonResponse({ ok: true, path: body.path });
+      }
+      if (path === '/api/v1/rename' && request.method === 'POST') {
+        const body = await request.json().catch(() => ({}));
+        if (!body.from || !body.to) return jsonResponse({ ok: false, error: 'missing from/to' }, 400);
+        try {
+          await moveVirtualPath(env, R2, body.from, body.to);
+          return jsonResponse({ ok: true });
+        } catch (err) {
+          const message = err?.message || 'rename failed';
+          return jsonResponse({ ok: false, error: message }, message === 'not found' ? 404 : 400);
+        }
+      }
+      if (path === '/api/v1/delete' && request.method === 'DELETE') {
+        const p = url.searchParams.get('path');
+        if (!p) return jsonResponse({ ok: false, error: 'missing path' }, 400);
+        await deleteVirtualPath(env, R2, p, ctx);
+        return jsonResponse({ ok: true, path: p });
+      }
+      if (path === '/api/v1/delete-batch' && request.method === 'POST') {
+        const body = await request.json().catch(() => ({}));
+        const paths = Array.isArray(body.paths) ? body.paths.filter(Boolean) : [];
+        if (!paths.length) return jsonResponse({ ok: false, error: 'missing paths' }, 400);
+        const result = await deleteMultipleVirtualPaths(env, R2, paths, ctx);
+        return jsonResponse({ ok: true, ...result });
+      }
+      return jsonResponse({ ok: false, error: 'unknown endpoint: ' + path }, 404);
+    }
+
     if (path === '/api/clipboard' && request.method === 'POST') {
       if (!await isAuthenticated(request, env)) return new Response('Unauthorized', { status: 401 });
       if (!isSameOriginRequest(request)) return csrfErrorResponse();
@@ -7393,6 +7750,24 @@ export default {
       if (!normalizeShareId(id)) return jsonResponse({ ok: false, error: 'missing id' }, 400);
       await deleteShare(env, id);
       return jsonResponse({ ok: true });
+    }
+
+    // ── API 密钥管理（Agent 接入，会话鉴权）──
+    if (path === '/api/agent-keys' && request.method === 'GET') {
+      return jsonResponse({ ok: true, keys: await listAgentKeys(env) });
+    }
+    if (path === '/api/agent-keys' && request.method === 'POST') {
+      if (!isSameOriginRequest(request)) return csrfErrorResponse();
+      const body = await request.json().catch(() => ({}));
+      const created = await createAgentKey(env, body.name);
+      return jsonResponse({ ok: true, key: created.rawKey, record: agentKeyPublic(created.record) });
+    }
+    if (path === '/api/agent-keys' && request.method === 'DELETE') {
+      if (!isSameOriginRequest(request)) return csrfErrorResponse();
+      const id = url.searchParams.get('id') || '';
+      if (!id) return jsonResponse({ ok: false, error: 'missing id' }, 400);
+      const ok = await revokeAgentKey(env, id);
+      return jsonResponse({ ok }, ok ? 200 : 404);
     }
 
     if (path === '/api/storage-nodes' && request.method === 'GET') {
