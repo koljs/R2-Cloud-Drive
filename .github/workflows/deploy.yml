@@ -27,9 +27,16 @@ jobs:
           CF_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CF_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
         run: |
-          ID=$(curl -sf -H "Authorization: Bearer $CF_API_TOKEN" \
-            "https://api.cloudflare.com/client/v4/accounts/$CF_ACCOUNT_ID/d1/database" \
-            | node -e "let d='';process.stdin.on('data',c=>d+=c).on('end',()=>{const j=JSON.parse(d);if(!j.success)throw new Error('API error: '+JSON.stringify(j.errors));const db=j.result.find(x=>x.name==='cloud-pan');if(!db)throw new Error('D1 database cloud-pan not found');console.log(db.uuid)})")
+          HTTP=$(curl -s -w '%{http_code}' -o /tmp/d1.json \
+            -H "Authorization: Bearer $CF_API_TOKEN" \
+            "https://api.cloudflare.com/client/v4/accounts/$CF_ACCOUNT_ID/d1/database")
+          echo "Cloudflare API HTTP $HTTP"
+          head -c 1500 /tmp/d1.json; echo
+          if [ "$HTTP" != "200" ]; then
+            echo "::error::D1 API 调用失败 (HTTP $HTTP)。若为 403/9109：请在 API Token 中为该令牌添加 D1 -> 读取 权限；若为 400：检查 CLOUDFLARE_ACCOUNT_ID 是否正确"
+            exit 1
+          fi
+          ID=$(node -e "const j=JSON.parse(require('fs').readFileSync('/tmp/d1.json','utf8'));const db=(j.result||[]).find(x=>x.name==='cloud-pan');if(!db)throw new Error('D1 database cloud-pan not found');console.log(db.uuid)")
           echo "db_id=$ID" >> "$GITHUB_OUTPUT"
 
       - name: Inject database id into wrangler config
