@@ -3190,6 +3190,8 @@ function closeSettings() { document.getElementById('settingsModal')?.classList.r
 
 // ── API 密钥（Agent 接入）──
 let agentKeysCache = [];
+let agentKeyPlainCache = {};
+let agentKeyExpandedId = '';
 async function loadAgentKeys() {
   const list = document.getElementById('agentKeyList');
   if (!list) return;
@@ -3197,10 +3199,54 @@ async function loadAgentKeys() {
     const res = await fetch('/api/agent-keys');
     const data = await res.json();
     agentKeysCache = Array.isArray(data.keys) ? data.keys : [];
+    await autoFillPromptFromKeys();
     renderAgentKeys();
   } catch (err) {
     list.innerHTML = '<div class="share-record-empty">密钥列表加载失败</div>';
   }
+}
+async function autoFillPromptFromKeys() {
+  const active = agentKeysCache.find(k => !k.revoked && k.revealable);
+  if (!active) return;
+  const key = await fetchPlainKey(active.id);
+  if (key) fillAgentPrompt(key);
+}
+async function fetchPlainKey(id) {
+  if (agentKeyPlainCache[id]) return agentKeyPlainCache[id];
+  try {
+    const res = await fetch('/api/agent-keys/reveal', { method: 'POST', headers: jsonHeaders(), body: JSON.stringify({ id: id }) });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || !data.key) return '';
+    agentKeyPlainCache[id] = data.key;
+    return data.key;
+  } catch (_) { return ''; }
+}
+async function toggleAgentKeyReveal(id) {
+  if (agentKeyExpandedId === id) { agentKeyExpandedId = ''; renderAgentKeys(); return; }
+  const key = await fetchPlainKey(id);
+  if (!key) { showSnackbar('该密钥无法回显，请点「重新生成」'); return; }
+  agentKeyExpandedId = id;
+  fillAgentPrompt(key);
+  renderAgentKeys();
+}
+async function copyExpandedKey() {
+  const value = document.getElementById('agentKeyPlainValue')?.textContent || '';
+  if (!value) return;
+  try { await navigator.clipboard.writeText(value); showSnackbar('密钥已复制'); }
+  catch (_) { window.prompt('请手动复制密钥', value); }
+}
+async function rotateAgentKeyNow(id) {
+  if (!window.confirm('重新生成后旧密钥立即失效，需把新密钥重新交给 AI 助手。继续？')) return;
+  try {
+    const res = await fetch('/api/agent-keys/rotate', { method: 'POST', headers: jsonHeaders(), body: JSON.stringify({ id: id }) });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || !data.key) throw new Error(data.error || ('HTTP ' + res.status));
+    agentKeyPlainCache[id] = data.key;
+    agentKeyExpandedId = id;
+    fillAgentPrompt(data.key);
+    showSnackbar('已生成新密钥，话术已更新');
+    await loadAgentKeys();
+  } catch (err) { showSnackbar('重新生成失败：' + (err.message || '网络错误')); }
 }
 function renderAgentKeys() {
   const list = document.getElementById('agentKeyList');
@@ -3212,24 +3258,44 @@ function renderAgentKeys() {
   const fmt = v => v ? new Date(v).toLocaleString('zh-CN', { year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' }) : '';
   const row = (k) => {
     const id = escapeHtml(k.id);
-    const danger = 'style="height:30px;padding:0 10px;font-size:12px;color:var(--error,#B3261E);border-color:var(--error,#B3261E)"';
-    const normal = 'style="height:30px;padding:0 10px;font-size:12px"';
-    const actions = k.revoked
-      ? '<button class="btn-outlined" ' + danger + ' onclick="removeAgentKey(\\'' + id + '\\')">删除</button>'
-      : '<button class="btn-outlined" ' + normal + ' onclick="revokeAgentKey(\\'' + id + '\\')">吊销</button>'
-        + '<button class="btn-outlined" ' + danger + ' onclick="removeAgentKey(\\'' + id + '\\')">删除</button>';
+    const normal = 'height:28px;padding:0 10px;font-size:12px';
+    const dangerStyle = 'height:28px;padding:0 10px;font-size:12px;color:var(--error,#B3261E);border-color:var(--error,#B3261E)';
+    const actions = [];
+    if (!k.revoked) {
+      if (k.revealable) {
+        const opened = agentKeyExpandedId === k.id;
+        actions.push('<button class="btn-text" style="height:28px;padding:0 8px;font-size:12px" onclick="toggleAgentKeyReveal(\\'' + id + '\\')">' + (opened ? '收起' : '查看密钥') + '</button>');
+      } else {
+        actions.push('<button class="btn-outlined" style="' + normal + '" onclick="rotateAgentKeyNow(\\'' + id + '\\')">重新生成</button>');
+      }
+      actions.push('<button class="btn-outlined" style="' + normal + '" onclick="revokeAgentKey(\\'' + id + '\\')">吊销</button>');
+    }
+    actions.push('<button class="btn-outlined" style="' + dangerStyle + '" onclick="removeAgentKey(\\'' + id + '\\')">删除</button>');
     const meta = (k.revoked ? '已吊销' : '有效') + ' · 创建 ' + fmt(k.createdAt) + ' · ' + (k.lastUsedAt ? '最后使用 ' + fmt(k.lastUsedAt) : '从未使用');
-    return '<div style="display:flex;align-items:center;gap:10px;padding:10px 12px;margin-bottom:8px;border:1px solid var(--outline);border-radius:10px;'
+    let extra = '';
+    if (!k.revoked && !k.revealable) {
+      extra = '<div style="font-size:11px;color:var(--warning,#F29900);margin-top:4px">旧版密钥只存哈希、无法回显，点「重新生成」换一枚可随时查看的</div>';
+    }
+    if (!k.revoked && agentKeyExpandedId === k.id && agentKeyPlainCache[k.id]) {
+      extra += '<div style="margin-top:8px;padding:8px 10px;background:var(--primary-light,#E8F0FE);border-radius:8px">'
+        + '<div id="agentKeyPlainValue" style="font-family:monospace;font-size:11px;word-break:break-all;color:var(--on-surface)">' + escapeHtml(agentKeyPlainCache[k.id]) + '</div>'
+        + '<div style="display:flex;align-items:center;gap:8px;margin-top:6px">'
+        + '<button class="btn-outlined" style="height:26px;padding:0 10px;font-size:12px" onclick="copyExpandedKey()">复制密钥</button>'
+        + '<span style="font-size:11px;opacity:.6">下方话术已同步填入</span></div></div>';
+    }
+    return '<div style="padding:10px 12px;margin-bottom:8px;border:1px solid var(--outline);border-radius:10px;'
       + (k.revoked ? 'opacity:.62;background:var(--background)' : 'background:var(--surface)') + '">'
-      + '<span class="material-icons-round" style="font-size:20px;flex-shrink:0;color:' + (k.revoked ? 'var(--on-surface-variant)' : 'var(--primary)') + '">vpn_key</span>'
+      + '<div style="display:flex;align-items:flex-start;gap:10px">'
+      + '<span class="material-icons-round" style="font-size:20px;flex-shrink:0;color:' + (k.revoked ? 'var(--on-surface-variant)' : 'var(--primary)') + ';margin-top:1px">vpn_key</span>'
       + '<div style="flex:1;min-width:0">'
       + '<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">'
       + '<span style="font-weight:500;font-size:14px">' + escapeHtml(k.name) + '</span>'
       + '<code style="font-size:11px;opacity:.65">' + escapeHtml(k.prefix) + '…</code></div>'
       + '<div style="font-size:11px;opacity:.68;margin-top:3px;display:flex;align-items:center;gap:5px">'
       + '<span style="display:inline-block;width:6px;height:6px;border-radius:50%;flex-shrink:0;background:' + (k.revoked ? 'var(--error,#B3261E)' : '#1E8E3E') + '"></span>'
-      + escapeHtml(meta) + '</div></div>'
-      + '<div style="display:flex;gap:6px;flex-shrink:0">' + actions + '</div></div>';
+      + escapeHtml(meta) + '</div>'
+      + extra + '</div></div>'
+      + '<div style="display:flex;gap:6px;justify-content:flex-end;flex-wrap:wrap;margin-top:8px">' + actions.join('') + '</div></div>';
   };
   const active = agentKeysCache.filter(k => !k.revoked);
   const revoked = agentKeysCache.filter(k => k.revoked);
@@ -3254,6 +3320,7 @@ async function createAgentKey() {
     const wrap = document.getElementById('agentKeyNewWrap');
     const value = document.getElementById('agentKeyNewValue');
     if (wrap && value) { value.textContent = data.key; wrap.style.display = ''; }
+    if (data.record && data.record.id) agentKeyPlainCache[data.record.id] = data.key;
     fillAgentPrompt(data.key);
     showSnackbar('密钥已创建，复制话术即可交给 AI 助手（含密钥）');
     await loadAgentKeys();
@@ -3296,7 +3363,7 @@ function fillAgentPrompt(key) {
   const box = document.getElementById('agentPromptBox');
   if (!box) return;
   const base = '安装 R2 云盘 Skill，用我提供的 API Key 连接我的云盘。技能地址：' + location.origin + '/skill.zip';
-  box.textContent = key ? base + '\\nAPI Key：' + key : base + '\\n（创建密钥后，这里会自动填入密钥，一键复制即可）';
+  box.textContent = key ? base + '\\nAPI Key：' + key : base + '\\n（暂无可用密钥，创建后会自动填入）';
 }
 async function copyAgentPrompt() {
   const text = document.getElementById('agentPromptBox')?.textContent || '';
@@ -4493,17 +4560,17 @@ function renderDrivePage(folders, files, currentPath, siteTitle, cloudIconUrl = 
       </div>
       <div id="settingsTab-apikeys" style="display:none">
         <label class="field-label"><span class="material-icons-round" style="font-size:16px;vertical-align:-3px">key</span> API 密钥（AI Agent 接入）</label>
-        <div id="agentKeyList" style="max-height:180px;overflow:auto;margin-bottom:10px"></div>
+        <div id="agentKeyList" style="max-height:220px;overflow:auto;margin-bottom:10px"></div>
         <div class="settings-actions">
           <input class="text-field" id="agentKeyName" type="text" placeholder="密钥名称（如：工作助手）" style="flex:1;min-width:0">
           <button class="btn-outlined" onclick="createAgentKey()"><span class="material-icons-round">add</span> 创建</button>
         </div>
         <div id="agentKeyNewWrap" style="display:none;margin-top:10px;padding:10px;border:1px solid var(--outline-variant,rgba(128,128,128,.3));border-radius:8px">
-          <div class="share-hint" style="margin-bottom:6px">⚠️ 密钥仅显示一次，请立即复制保存：</div>
+          <div class="share-hint" style="margin-bottom:6px">新密钥已创建（列表中可随时查看）：</div>
           <div id="agentKeyNewValue" style="word-break:break-all;user-select:all;font-family:monospace;font-size:12px;padding:6px;background:var(--surface-variant,rgba(128,128,128,.1));border-radius:6px"></div>
           <button class="btn-outlined" style="margin-top:8px" onclick="copyAgentKeyOnce()"><span class="material-icons-round">content_copy</span> 复制密钥</button>
         </div>
-        <div class="share-hint" style="margin-top:14px">让 AI 助手（如 WorkBuddy）接入云盘：创建一枚密钥，然后把下面的话术和密钥一起发给它。</div>
+        <div class="share-hint" style="margin-top:14px">让 AI 助手（如 WorkBuddy）接入云盘：密钥会自动填入下面的话术，复制发给它即可。任何设备登录后打开这里，看到的都是同一枚密钥。</div>
         <div id="agentPromptBox" style="word-break:break-all;font-size:12px;white-space:pre-wrap;padding:8px;background:var(--surface-variant,rgba(128,128,128,.1));border-radius:6px;max-height:110px;overflow:auto"></div>
         <button class="btn-outlined" style="margin-top:8px" onclick="copyAgentPrompt()"><span class="material-icons-round">content_copy</span> 复制接入话术</button>
       </div>
@@ -5225,6 +5292,59 @@ async function listShares(env, filterPath = '') {
 
 // ── Agent API Keys（AI Agent 接入）──
 const AGENT_KEY_PREFIX = 'r2drive:agentkey:';
+const AGENT_KEY_ENC_SALT = 'r2drive-agent-key-salt-v1';
+const AGENT_KEY_ENC_INFO = 'r2drive agent key secret v1';
+
+function bytesToB64(bytes) {
+  const arr = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+  let s = '';
+  for (let i = 0; i < arr.length; i++) s += String.fromCharCode(arr[i]);
+  return btoa(s);
+}
+
+function b64ToBytes(b64) {
+  const s = atob(String(b64 || ''));
+  const out = new Uint8Array(s.length);
+  for (let i = 0; i < s.length; i++) out[i] = s.charCodeAt(i);
+  return out;
+}
+
+// 用环境密钥（优先 AGENT_KEY_SECRET，其次访问密码）HKDF 派生 AES-GCM 密钥，
+// 让密钥明文可安全地回显给已登录用户，而不是只存一次性哈希
+async function agentKeyCipherKey(env) {
+  const material = String(env.AGENT_KEY_SECRET || env.ACCESS_PASSWORD || env.STORAGE_NODE_TOKEN || 'r2drive-agent-key-local');
+  const enc = new TextEncoder();
+  const base = await crypto.subtle.importKey('raw', enc.encode(material), 'HKDF', false, ['deriveKey']);
+  return crypto.subtle.deriveKey(
+    { name: 'HKDF', hash: 'SHA-256', salt: enc.encode(AGENT_KEY_ENC_SALT), info: enc.encode(AGENT_KEY_ENC_INFO) },
+    base,
+    { name: 'AES-GCM', length: 256 },
+    false,
+    ['encrypt', 'decrypt']
+  );
+}
+
+async function encryptAgentSecret(env, plaintext) {
+  const key = await agentKeyCipherKey(env);
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const ct = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, new TextEncoder().encode(String(plaintext || '')));
+  const combined = new Uint8Array(iv.length + ct.byteLength);
+  combined.set(iv, 0);
+  combined.set(new Uint8Array(ct), iv.length);
+  return bytesToB64(combined);
+}
+
+async function decryptAgentSecret(env, payload) {
+  try {
+    const raw = b64ToBytes(payload);
+    if (raw.length < 13) return '';
+    const key = await agentKeyCipherKey(env);
+    const plain = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: raw.slice(0, 12) }, key, raw.slice(12));
+    return new TextDecoder().decode(plain);
+  } catch (_) {
+    return '';
+  }
+}
 
 function agentKeyPublic(record) {
   return {
@@ -5233,7 +5353,8 @@ function agentKeyPublic(record) {
     prefix: record.prefix,
     createdAt: record.createdAt || '',
     lastUsedAt: record.lastUsedAt || null,
-    revoked: !!record.revoked
+    revoked: !!record.revoked,
+    revealable: !!record.enc
   };
 }
 
@@ -5252,11 +5373,35 @@ async function createAgentKey(env, name) {
     name: String(name || '').trim().slice(0, 40) || 'Agent Key',
     hash: await sha256Hex(rawKey),
     prefix: rawKey.slice(0, 12),
+    enc: await encryptAgentSecret(env, rawKey),
     createdAt: new Date().toISOString(),
     lastUsedAt: null,
     revoked: false
   };
   await kvPutJson(env, AGENT_KEY_PREFIX + record.id, record);
+  return { record, rawKey };
+}
+
+async function getAgentKeyRecord(env, id) {
+  if (!id) return null;
+  const record = await kvGetJson(env, AGENT_KEY_PREFIX + String(id));
+  return record || null;
+}
+
+// 为旧版（只存哈希、无密文）密钥重新生成明文并加密保存，id 与名称不变
+async function rotateAgentKey(env, id) {
+  const key = AGENT_KEY_PREFIX + String(id || '');
+  const record = await kvGetJson(env, key);
+  if (!record) return null;
+  const bytes = new Uint8Array(24);
+  crypto.getRandomValues(bytes);
+  const rawKey = 'rcd_' + Array.from(bytes, b => b.toString(16).padStart(2, '0')).join('');
+  record.hash = await sha256Hex(rawKey);
+  record.prefix = rawKey.slice(0, 12);
+  record.enc = await encryptAgentSecret(env, rawKey);
+  record.lastUsedAt = null;
+  record.rotatedAt = new Date().toISOString();
+  await kvPutJson(env, key, record);
   return { record, rawKey };
 }
 
@@ -7895,6 +8040,24 @@ export default {
       }
       const ok = await revokeAgentKey(env, id);
       return jsonResponse({ ok }, ok ? 200 : 404);
+    }
+    if (path === '/api/agent-keys/reveal' && request.method === 'POST') {
+      if (!isSameOriginRequest(request)) return csrfErrorResponse();
+      const body = await request.json().catch(() => ({}));
+      const record = await getAgentKeyRecord(env, body.id);
+      if (!record) return jsonResponse({ ok: false, error: 'not found' }, 404);
+      if (record.revoked) return jsonResponse({ ok: false, error: 'revoked' }, 410);
+      if (!record.enc) return jsonResponse({ ok: false, error: 'legacy' }, 409);
+      const key = await decryptAgentSecret(env, record.enc);
+      if (!key) return jsonResponse({ ok: false, error: 'decrypt_failed' }, 409);
+      return jsonResponse({ ok: true, key });
+    }
+    if (path === '/api/agent-keys/rotate' && request.method === 'POST') {
+      if (!isSameOriginRequest(request)) return csrfErrorResponse();
+      const body = await request.json().catch(() => ({}));
+      const rotated = await rotateAgentKey(env, body.id);
+      if (!rotated) return jsonResponse({ ok: false, error: 'not found' }, 404);
+      return jsonResponse({ ok: true, key: rotated.rawKey, record: agentKeyPublic(rotated.record) });
     }
 
     if (path === '/api/storage-nodes' && request.method === 'GET') {
