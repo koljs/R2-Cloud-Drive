@@ -3253,7 +3253,7 @@ function fillAgentPrompt(key) {
   const box = document.getElementById('agentPromptBox');
   if (!box) return;
   const base = '安装 R2 云盘 Skill，用我提供的 API Key 连接我的云盘。技能地址：' + location.origin + '/skill.zip';
-  box.textContent = key ? base + '\nAPI Key：' + key : base + '\n（创建密钥后，这里会自动填入密钥，一键复制即可）';
+  box.textContent = key ? base + '\\nAPI Key：' + key : base + '\\n（创建密钥后，这里会自动填入密钥，一键复制即可）';
 }
 async function copyAgentPrompt() {
   const text = document.getElementById('agentPromptBox')?.textContent || '';
