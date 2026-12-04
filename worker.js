@@ -7378,12 +7378,12 @@ export default {
 
         // ── Auth endpoints ──
     // ── Cookie 诊断（临时，排查国产浏览器 Set-Cookie 丢失）──
-    const debugLog = (entry) => {
-      kvGetJson(env, 'r2drive:debug:login').then(log => {
-        log = Array.isArray(log) ? log : [];
+    const debugLog = async (entry) => {
+      try {
+        const log = (await kvGetJson(env, 'r2drive:debug:login')) || [];
         log.push(entry);
-        return kvPutJson(env, 'r2drive:debug:login', log.slice(-30));
-      }).catch(() => {});
+        await kvPutJson(env, 'r2drive:debug:login', log.slice(-30));
+      } catch (_) {}
     };
     if (path === '/cookie-test') {
       return new Response(null, { status: 302, headers: {
@@ -7457,7 +7457,7 @@ export default {
       }
       const token = await generateToken(password, env.ACCESS_PASSWORD);
       const _ok = password === env.ACCESS_PASSWORD;
-      debugLog({ t: Date.now(), kind: 'login-post', ua: (request.headers.get('User-Agent') || '').slice(0, 100), mode: isForm ? 'form' : 'json', ok: _ok, pwdLen: password.length });
+      await debugLog({ t: Date.now(), kind: 'login-post', ua: (request.headers.get('User-Agent') || '').slice(0, 100), mode: isForm ? 'form' : 'json', ok: _ok, pwdLen: password.length });
       if (password !== env.ACCESS_PASSWORD) {
         if (isForm) return new Response(null, { status: 303, headers: { 'Location': '/login?error=wrong' } });
         return Response.json({ ok: false });
@@ -7743,7 +7743,7 @@ export default {
         return new Response('Unauthorized', { status: 401 });
       }
       const _ua = (request.headers.get('User-Agent') || '').slice(0, 100);
-      if (_ua.toLowerCase().includes('heytap')) debugLog({ t: Date.now(), kind: 'bounce', ua: _ua, cookie: (request.headers.get('Cookie') || '').slice(0, 160), authed });
+      if (_ua.toLowerCase().includes('heytap')) await debugLog({ t: Date.now(), kind: 'bounce', ua: _ua, cookie: (request.headers.get('Cookie') || '').slice(0, 160), authed });
       return Response.redirect(new URL('/login', request.url), 302);
     }
 
