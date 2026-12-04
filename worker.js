@@ -7377,65 +7377,6 @@ export default {
     }
 
         // ── Auth endpoints ──
-    // ── Cookie 诊断（临时，排查国产浏览器 Set-Cookie 丢失）──
-    const debugLog = async (entry) => {
-      try {
-        const log = (await kvGetJson(env, 'r2drive:debug:login')) || [];
-        log.push(entry);
-        await kvPutJson(env, 'r2drive:debug:login', log.slice(-30));
-      } catch (_) {}
-    };
-    if (path === '/cookie-test') {
-      return new Response(null, { status: 302, headers: {
-        'Location': '/cookie-result',
-        'Set-Cookie': 'cftest1=nav302; Path=/; Max-Age=600; SameSite=Lax'
-      } });
-    }
-    if (path === '/api/cookie-set2') {
-      return new Response(JSON.stringify({ ok: true }), { headers: {
-        'Content-Type': 'application/json',
-        'Set-Cookie': 'cftest2=fetchset; Path=/; Max-Age=600; SameSite=Lax'
-      } });
-    }
-    if (path === '/api/cookie-echo') {
-      const cookie = request.headers.get('Cookie') || '';
-      return new Response(JSON.stringify({
-        nav302: cookie.includes('cftest1=nav302'),
-        fetchset: cookie.includes('cftest2=fetchset'),
-        cookieHeader: cookie.slice(0, 300)
-      }), { headers: { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*' } });
-    }
-    if (path === '/cookie-result') {
-      const cookie = request.headers.get('Cookie') || '';
-      const nav302 = cookie.includes('cftest1=nav302');
-      return new Response(`<!DOCTYPE html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Cookie 诊断</title></head><body style="font-family:monospace;padding:20px;background:#111;color:#0f0;font-size:14px">
-<h3>Cookie 诊断结果</h3>
-<p>① 302 导航 Set-Cookie（服务端回读）：<b style="color:${nav302 ? '#0f0' : '#f44'}">${nav302 ? '已保存 ✓' : '丢失 ✗'}</b></p>
-<p>② JS fetch 请求是否携带 cookie：<span id="r2">检测中…</span></p>
-<p>③ JS fetch 响应 Set-Cookie 后回读：<span id="r3">检测中…</span></p>
-<p>④ document.cookie（JS 可见部分）：<span id="r4"></span></p>
-<p>⑤ User-Agent：<br><span style="font-size:11px;color:#888" id="r5"></span></p>
-<script>
-(async () => {
-  document.getElementById('r4').textContent = document.cookie || '(空)';
-  document.getElementById('r5').textContent = navigator.userAgent;
-  try {
-    const r2 = await fetch('/api/cookie-echo');
-    const d2 = await r2.json();
-    document.getElementById('r2').textContent = d2.nav302 ? '已携带 ✓' : '未携带 ✗';
-    await fetch('/api/cookie-set2');
-    const r3 = await fetch('/api/cookie-echo');
-    const d3 = await r3.json();
-    document.getElementById('r3').textContent = d3.fetchset ? '已保存 ✓' : '丢失 ✗';
-  } catch (e) {
-    document.getElementById('r2').textContent = '检测失败: ' + e.message;
-    document.getElementById('r3').textContent = '检测失败';
-  }
-})();
-</script>
-</body></html>`, { headers: { 'Content-Type': 'text/html;charset=UTF-8' } });
-    }
-
     if (path === '/login') {
       if (request.method === 'GET') {
         const loginError = url.searchParams.get('error') === 'wrong' ? '密码错误，请重试' : '';
@@ -7456,8 +7397,6 @@ export default {
         password = String(body.password || '');
       }
       const token = await generateToken(password, env.ACCESS_PASSWORD);
-      const _ok = password === env.ACCESS_PASSWORD;
-      await debugLog({ t: Date.now(), kind: 'login-post', ua: (request.headers.get('User-Agent') || '').slice(0, 100), mode: isForm ? 'form' : 'json', ok: _ok, pwdLen: password.length });
       if (password !== env.ACCESS_PASSWORD) {
         if (isForm) return new Response(null, { status: 303, headers: { 'Location': '/login?error=wrong' } });
         return Response.json({ ok: false });
@@ -7742,8 +7681,6 @@ export default {
         }
         return new Response('Unauthorized', { status: 401 });
       }
-      const _ua = (request.headers.get('User-Agent') || '').slice(0, 100);
-      if (_ua.toLowerCase().includes('heytap')) await debugLog({ t: Date.now(), kind: 'bounce', ua: _ua, cookie: (request.headers.get('Cookie') || '').slice(0, 160), authed });
       return Response.redirect(new URL('/login', request.url), 302);
     }
 
