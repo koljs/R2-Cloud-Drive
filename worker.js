@@ -3170,7 +3170,6 @@ function openSettings() {
   document.getElementById('settingsModal')?.classList.add('open');
   switchSettingsTab('appearance');
   refreshBgPreview();
-  fillAgentPrompt();
 }
 function switchSettingsTab(name) {
   const appearance = document.getElementById('settingsTab-appearance');
@@ -3199,17 +3198,17 @@ async function loadAgentKeys() {
     const res = await fetch('/api/agent-keys');
     const data = await res.json();
     agentKeysCache = Array.isArray(data.keys) ? data.keys : [];
-    await autoFillPromptFromKeys();
+    if (!agentKeyExpandedId) await autoExpandFirstKey();
     renderAgentKeys();
   } catch (err) {
     list.innerHTML = '<div class="share-record-empty">密钥列表加载失败</div>';
   }
 }
-async function autoFillPromptFromKeys() {
+async function autoExpandFirstKey() {
   const active = agentKeysCache.find(k => !k.revoked && k.revealable);
   if (!active) return;
   const key = await fetchPlainKey(active.id);
-  if (key) fillAgentPrompt(key);
+  if (key) agentKeyExpandedId = active.id;
 }
 async function fetchPlainKey(id) {
   if (agentKeyPlainCache[id]) return agentKeyPlainCache[id];
@@ -3226,8 +3225,30 @@ async function toggleAgentKeyReveal(id) {
   const key = await fetchPlainKey(id);
   if (!key) { showSnackbar('该密钥无法回显，请点「重新生成」'); return; }
   agentKeyExpandedId = id;
-  fillAgentPrompt(key);
   renderAgentKeys();
+}
+function keyScopeLabel(k) {
+  const scope = k.scope ? '/' + k.scope : '整个云盘';
+  const perms = Array.isArray(k.permissions) && k.permissions.length ? k.permissions : ['read', 'write'];
+  return scope + ' · ' + (perms.includes('write') ? '读写' : '只读');
+}
+function buildKeyPrompt(k, key) {
+  const lines = [];
+  lines.push('安装 R2 云盘 Skill，用我提供的 API Key 连接我的云盘。技能地址：' + location.origin + '/skill.zip');
+  lines.push('API Key：' + key);
+  lines.push('密钥名称：' + (k.name || 'Agent Key'));
+  lines.push('授权范围：' + (k.scope ? '/' + k.scope : '整个云盘'));
+  lines.push('操作权限：' + ((Array.isArray(k.permissions) ? k.permissions : ['read', 'write']).includes('write') ? '读写（可浏览、下载、上传、新建、重命名、删除）' : '只读（仅可浏览与下载，不要上传、修改或删除）'));
+  lines.push('开始前请先调用 GET /api/v1/key-info 确认范围与权限；超出范围会返回 403 out_of_scope，遇到 403 请停止并告知我。');
+  return lines.join('\\n');
+}
+async function copyKeyPrompt(id) {
+  const k = agentKeysCache.find(x => x.id === id);
+  const key = agentKeyPlainCache[id];
+  if (!k || !key) return;
+  const text = buildKeyPrompt(k, key);
+  try { await navigator.clipboard.writeText(text); showSnackbar('接入话术已复制'); }
+  catch (_) { window.prompt('请手动复制接入话术', text); }
 }
 async function copyExpandedKey() {
   const value = document.getElementById('agentKeyPlainValue')?.textContent || '';
@@ -3243,8 +3264,7 @@ async function rotateAgentKeyNow(id) {
     if (!res.ok || !data.key) throw new Error(data.error || ('HTTP ' + res.status));
     agentKeyPlainCache[id] = data.key;
     agentKeyExpandedId = id;
-    fillAgentPrompt(data.key);
-    showSnackbar('已生成新密钥，话术已更新');
+    showSnackbar('已生成新密钥，展开即可看到专属话术');
     await loadAgentKeys();
   } catch (err) { showSnackbar('重新生成失败：' + (err.message || '网络错误')); }
 }
@@ -3277,11 +3297,16 @@ function renderAgentKeys() {
       extra = '<div style="font-size:11px;color:var(--warning,#F29900);margin-top:4px">旧版密钥只存哈希、无法回显，点「重新生成」换一枚可随时查看的</div>';
     }
     if (!k.revoked && agentKeyExpandedId === k.id && agentKeyPlainCache[k.id]) {
-      extra += '<div style="margin-top:8px;padding:8px 10px;background:var(--primary-light,#E8F0FE);border-radius:8px">'
+      const prompt = buildKeyPrompt(k, agentKeyPlainCache[k.id]);
+      extra += '<div style="margin-top:8px;padding:10px;background:var(--primary-light,#E8F0FE);border-radius:8px">'
+        + '<div style="font-size:11px;opacity:.65;margin-bottom:3px">API Key</div>'
         + '<div id="agentKeyPlainValue" style="font-family:monospace;font-size:11px;word-break:break-all;color:var(--on-surface)">' + escapeHtml(agentKeyPlainCache[k.id]) + '</div>'
-        + '<div style="display:flex;align-items:center;gap:8px;margin-top:6px">'
-        + '<button class="btn-outlined" style="height:26px;padding:0 10px;font-size:12px" onclick="copyExpandedKey()">复制密钥</button>'
-        + '<span style="font-size:11px;opacity:.6">下方话术已同步填入</span></div></div>';
+        + '<div style="font-size:11px;opacity:.65;margin:10px 0 3px">专属接入话术（含范围与权限，可直接发给 AI 助手）</div>'
+        + '<div style="font-size:11px;line-height:1.6;white-space:pre-wrap;word-break:break-all;max-height:140px;overflow:auto;padding:6px 8px;background:var(--surface,#fff);border-radius:6px;color:var(--on-surface)">' + escapeHtml(prompt) + '</div>'
+        + '<div style="display:flex;align-items:center;gap:6px;margin-top:8px;flex-wrap:wrap">'
+        + '<button class="btn-outlined" style="height:26px;padding:0 10px;font-size:12px" onclick="copyKeyPrompt(\\'' + id + '\\')">复制话术</button>'
+        + '<button class="btn-outlined" style="height:26px;padding:0 10px;font-size:12px" onclick="copyExpandedKey()">只复制密钥</button>'
+        + '</div></div>';
     }
     return '<div style="padding:10px 12px;margin-bottom:8px;border:1px solid var(--outline);border-radius:10px;'
       + (k.revoked ? 'opacity:.62;background:var(--background)' : 'background:var(--surface)') + '">'
@@ -3291,6 +3316,7 @@ function renderAgentKeys() {
       + '<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">'
       + '<span style="font-weight:500;font-size:14px">' + escapeHtml(k.name) + '</span>'
       + '<code style="font-size:11px;opacity:.65">' + escapeHtml(k.prefix) + '…</code></div>'
+      + '<div style="margin-top:4px"><span style="font-size:10px;padding:1px 6px;border-radius:999px;background:var(--primary-light,#E8F0FE);color:var(--primary)">' + escapeHtml(keyScopeLabel(k)) + '</span></div>'
       + '<div style="font-size:11px;opacity:.68;margin-top:3px;display:flex;align-items:center;gap:5px">'
       + '<span style="display:inline-block;width:6px;height:6px;border-radius:50%;flex-shrink:0;background:' + (k.revoked ? 'var(--error,#B3261E)' : '#1E8E3E') + '"></span>'
       + escapeHtml(meta) + '</div>'
@@ -3312,25 +3338,23 @@ function renderAgentKeys() {
 async function createAgentKey() {
   const input = document.getElementById('agentKeyName');
   const name = input ? input.value.trim() : '';
+  const permEl = document.getElementById('agentKeyPerm');
+  const scopeEl = document.getElementById('agentKeyScope');
+  const permissions = permEl && permEl.value === 'read' ? ['read'] : ['read', 'write'];
+  const scope = scopeEl ? scopeEl.value.trim() : '';
+  if (scope && scope.includes('..')) { showSnackbar('文件夹路径不合法'); return; }
   try {
-    const res = await fetch('/api/agent-keys', { method: 'POST', headers: jsonHeaders(), body: JSON.stringify({ name: name }) });
+    const res = await fetch('/api/agent-keys', { method: 'POST', headers: jsonHeaders(), body: JSON.stringify({ name: name, scope: scope, permissions: permissions }) });
     const data = await res.json();
     if (!res.ok || !data.key) { showSnackbar('创建失败：' + (data.error || '未知错误')); return; }
     if (input) input.value = '';
-    const wrap = document.getElementById('agentKeyNewWrap');
-    const value = document.getElementById('agentKeyNewValue');
-    if (wrap && value) { value.textContent = data.key; wrap.style.display = ''; }
-    if (data.record && data.record.id) agentKeyPlainCache[data.record.id] = data.key;
-    fillAgentPrompt(data.key);
-    showSnackbar('密钥已创建，复制话术即可交给 AI 助手（含密钥）');
+    if (data.record && data.record.id) {
+      agentKeyPlainCache[data.record.id] = data.key;
+      agentKeyExpandedId = data.record.id;
+    }
+    showSnackbar('密钥已创建，展开即可复制专属话术');
     await loadAgentKeys();
   } catch (err) { showSnackbar('创建失败：' + (err.message || '网络错误')); }
-}
-async function copyAgentKeyOnce() {
-  const value = document.getElementById('agentKeyNewValue')?.textContent || '';
-  if (!value) return;
-  try { await navigator.clipboard.writeText(value); showSnackbar('密钥已复制'); }
-  catch (_) { window.prompt('请手动复制密钥', value); }
 }
 async function revokeAgentKey(id) {
   if (!window.confirm('确定吊销该密钥？使用它的 AI Agent 将立即失去访问权限。')) return;
@@ -3358,18 +3382,6 @@ async function purgeRevokedKeys() {
     showSnackbar('已清理 ' + (data.removed || 0) + ' 条');
     await loadAgentKeys();
   } catch (err) { showSnackbar('清理失败：' + (err.message || '网络错误')); }
-}
-function fillAgentPrompt(key) {
-  const box = document.getElementById('agentPromptBox');
-  if (!box) return;
-  const base = '安装 R2 云盘 Skill，用我提供的 API Key 连接我的云盘。技能地址：' + location.origin + '/skill.zip';
-  box.textContent = key ? base + '\\nAPI Key：' + key : base + '\\n（暂无可用密钥，创建后会自动填入）';
-}
-async function copyAgentPrompt() {
-  const text = document.getElementById('agentPromptBox')?.textContent || '';
-  if (!text) return;
-  try { await navigator.clipboard.writeText(text); showSnackbar('话术已复制'); }
-  catch (_) { window.prompt('请手动复制话术', text); }
 }
 async function saveUiTheme(theme) {
   applyUiTheme(theme);
@@ -4560,19 +4572,17 @@ function renderDrivePage(folders, files, currentPath, siteTitle, cloudIconUrl = 
       </div>
       <div id="settingsTab-apikeys" style="display:none">
         <label class="field-label"><span class="material-icons-round" style="font-size:16px;vertical-align:-3px">key</span> API 密钥（AI Agent 接入）</label>
-        <div id="agentKeyList" style="max-height:220px;overflow:auto;margin-bottom:10px"></div>
-        <div class="settings-actions">
-          <input class="text-field" id="agentKeyName" type="text" placeholder="密钥名称（如：工作助手）" style="flex:1;min-width:0">
+        <div id="agentKeyList" style="max-height:240px;overflow:auto;margin-bottom:10px"></div>
+        <div class="settings-actions" style="flex-wrap:wrap">
+          <input class="text-field" id="agentKeyName" type="text" placeholder="密钥名称（如：工作助手）" style="flex:1;min-width:120px">
+          <select class="text-field" id="agentKeyPerm" style="width:88px;flex-shrink:0">
+            <option value="write">读写</option>
+            <option value="read">只读</option>
+          </select>
           <button class="btn-outlined" onclick="createAgentKey()"><span class="material-icons-round">add</span> 创建</button>
         </div>
-        <div id="agentKeyNewWrap" style="display:none;margin-top:10px;padding:10px;border:1px solid var(--outline-variant,rgba(128,128,128,.3));border-radius:8px">
-          <div class="share-hint" style="margin-bottom:6px">新密钥已创建（列表中可随时查看）：</div>
-          <div id="agentKeyNewValue" style="word-break:break-all;user-select:all;font-family:monospace;font-size:12px;padding:6px;background:var(--surface-variant,rgba(128,128,128,.1));border-radius:6px"></div>
-          <button class="btn-outlined" style="margin-top:8px" onclick="copyAgentKeyOnce()"><span class="material-icons-round">content_copy</span> 复制密钥</button>
-        </div>
-        <div class="share-hint" style="margin-top:14px">让 AI 助手（如 WorkBuddy）接入云盘：密钥会自动填入下面的话术，复制发给它即可。任何设备登录后打开这里，看到的都是同一枚密钥。</div>
-        <div id="agentPromptBox" style="word-break:break-all;font-size:12px;white-space:pre-wrap;padding:8px;background:var(--surface-variant,rgba(128,128,128,.1));border-radius:6px;max-height:110px;overflow:auto"></div>
-        <button class="btn-outlined" style="margin-top:8px" onclick="copyAgentPrompt()"><span class="material-icons-round">content_copy</span> 复制接入话术</button>
+        <input class="text-field" id="agentKeyScope" type="text" placeholder="限定文件夹：如 photos/2026（留空 = 整个云盘）" style="margin-top:8px;width:100%">
+        <div class="share-hint" style="margin-top:10px">每枚密钥可限定可访问的文件夹与读写权限。点「查看密钥」展开后，可复制该密钥专属的接入话术（含密钥、范围与权限），直接发给 AI 助手即可。</div>
       </div>
     </div>
     <div class="modal-footer">
@@ -5351,11 +5361,61 @@ function agentKeyPublic(record) {
     id: record.id,
     name: record.name,
     prefix: record.prefix,
+    scope: normalizeVirtualPath(record.scope || ''),
+    permissions: normalizeAgentPermissions(record.permissions),
     createdAt: record.createdAt || '',
     lastUsedAt: record.lastUsedAt || null,
     revoked: !!record.revoked,
     revealable: !!record.enc
   };
+}
+
+// 密钥权限模型：scope（文件夹前缀，空=整个云盘）+ permissions（read / write）
+function normalizeAgentPermissions(value) {
+  const list = Array.isArray(value) ? value.filter(p => p === 'read' || p === 'write') : [];
+  const unique = Array.from(new Set(list));
+  if (!unique.length) return ['read', 'write'];
+  if (unique.includes('write') && !unique.includes('read')) unique.push('read');
+  return unique.sort();
+}
+
+function normalizeAgentScope(value) {
+  const clean = normalizeVirtualPath(value || '');
+  return clean;
+}
+
+function agentKeyCan(record, action) {
+  return normalizeAgentPermissions(record && record.permissions).includes(action);
+}
+
+// 路径是否落在密钥授权范围内；scope 为空表示整个云盘
+function agentKeyPathAllowed(record, path) {
+  const scope = normalizeAgentScope(record && record.scope);
+  if (!scope) return true;
+  const clean = normalizeVirtualPath(path || '');
+  return clean === scope || clean.startsWith(scope + '/');
+}
+
+// 请求路径归一化：空路径落到密钥根目录
+function agentKeyTargetPath(record, requested) {
+  const clean = normalizeVirtualPath(requested || '');
+  return clean || normalizeAgentScope(record && record.scope);
+}
+
+function agentKeyScopeError(scope) {
+  return jsonResponse({
+    ok: false,
+    error: 'out_of_scope',
+    message: '该 API Key 仅允许访问 /' + scope + ' 及其子目录，此路径超出授权范围。请停止操作并告知用户。'
+  }, 403);
+}
+
+function agentKeyReadOnlyError() {
+  return jsonResponse({
+    ok: false,
+    error: 'read_only',
+    message: '该 API Key 为只读权限，只允许浏览与下载，禁止上传、新建、重命名或删除。'
+  }, 403);
 }
 
 async function listAgentKeys(env) {
@@ -5364,7 +5424,7 @@ async function listAgentKeys(env) {
   return records.sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || ''))).map(agentKeyPublic);
 }
 
-async function createAgentKey(env, name) {
+async function createAgentKey(env, name, options = {}) {
   const bytes = new Uint8Array(24);
   crypto.getRandomValues(bytes);
   const rawKey = 'rcd_' + Array.from(bytes, b => b.toString(16).padStart(2, '0')).join('');
@@ -5374,6 +5434,8 @@ async function createAgentKey(env, name) {
     hash: await sha256Hex(rawKey),
     prefix: rawKey.slice(0, 12),
     enc: await encryptAgentSecret(env, rawKey),
+    scope: normalizeAgentScope(options.scope),
+    permissions: normalizeAgentPermissions(options.permissions),
     createdAt: new Date().toISOString(),
     lastUsedAt: null,
     revoked: false
@@ -6922,10 +6984,19 @@ function buildAgentSkillMarkdown(origin) {
     '- 认证方式：所有 /api/v1/* 请求必须携带请求头 `X-API-Key: <用户的 API Key>`（也接受 `Authorization: Bearer <key>`）',
     '- API Key 由用户在云盘"设置 → API 密钥"中创建后提供给你（通常已在对话中给出）。若还没有，请提示用户去创建并向你提供。',
     '',
+    '## 权限范围（重要）',
+    '',
+    '每枚 API Key 可能被限制在某个文件夹内，且可能是只读的。开始任何写操作前先用 `GET /api/v1/key-info` 确认自己的范围与权限：',
+    '',
+    '- 返回 `scope`（如 `/photos`，`/` 表示整个云盘）与 `permissions`（`["read"]` 或 `["read","write"]`）。',
+    '- 超出 scope 的路径会返回 HTTP 403 与 `error: "out_of_scope"`；只读密钥做写操作会返回 HTTP 403 与 `error: "read_only"`。',
+    '- 遇到 403 不要反复重试，也不要尝试用其它路径绕过，直接告知用户该操作超出密钥授权范围。',
+    '',
     '## 接口列表',
     '',
     '| 方法 | 路径 | 说明 |',
     '|---|---|---|',
+    '| GET | /api/v1/key-info | 查看当前密钥的名称、可访问范围与读写权限，开工前先调用 |',
     '| GET | /api/v1/list?path= | 列出某目录的单层内容（folders + files） |',
     '| GET | /api/v1/tree?path=&limit=500 | 递归列出目录下所有文件（含完整路径与大小），整理文件前先用它摸清结构 |',
     '| GET | /api/v1/download?path= | 下载文件；如果路径是文件夹则返回 ZIP 压缩包 |',
@@ -7737,41 +7808,63 @@ export default {
       return buildSkillZipResponse(url.origin);
     }
 
-    // ── Agent API v1（X-API-Key 认证）──
+    // ── Agent API v1（X-API-Key 认证 + 范围/权限校验）──
     if (path.startsWith('/api/v1/')) {
-      if (!await authenticateAgentKey(request, env)) {
+      const keyRecord = await authenticateAgentKey(request, env);
+      if (!keyRecord) {
         return jsonResponse({ ok: false, error: 'invalid or missing API key. Use header: X-API-Key: <key>（在云盘"设置 → API 密钥"中创建）' }, 401);
       }
-      if (path === '/api/v1/list') {
-        const p = url.searchParams.get('path') || '';
-        const { folders, files } = await listDirectory(env, p);
-        return jsonResponse({ ok: true, path: p || '/', folders, files });
-      }
-      if (path === '/api/v1/tree') {
-        const p = url.searchParams.get('path') || '';
-        const limit = Math.min(Math.max(Number(url.searchParams.get('limit')) || 500, 1), 2000);
-        const entries = await listAllFileEntries(env, p);
+      const keyScope = normalizeAgentScope(keyRecord.scope);
+      const denyWrite = () => agentKeyReadOnlyError();
+      const denyScope = (p) => agentKeyScopeError(keyScope || '/');
+
+      if (path === '/api/v1/key-info') {
         return jsonResponse({
           ok: true,
-          path: p || '/',
+          name: keyRecord.name,
+          scope: keyScope ? '/' + keyScope : '/',
+          permissions: normalizeAgentPermissions(keyRecord.permissions)
+        });
+      }
+      if (path === '/api/v1/list') {
+        if (!agentKeyCan(keyRecord, 'read')) return agentKeyReadOnlyError();
+        const target = agentKeyTargetPath(keyRecord, url.searchParams.get('path') || '');
+        if (!agentKeyPathAllowed(keyRecord, target)) return denyScope(target);
+        const { folders, files } = await listDirectory(env, target);
+        return jsonResponse({ ok: true, path: '/' + target, scope: keyScope ? '/' + keyScope : '/', folders, files });
+      }
+      if (path === '/api/v1/tree') {
+        if (!agentKeyCan(keyRecord, 'read')) return agentKeyReadOnlyError();
+        const target = agentKeyTargetPath(keyRecord, url.searchParams.get('path') || '');
+        if (!agentKeyPathAllowed(keyRecord, target)) return denyScope(target);
+        const limit = Math.min(Math.max(Number(url.searchParams.get('limit')) || 500, 1), 2000);
+        const entries = await listAllFileEntries(env, target);
+        return jsonResponse({
+          ok: true,
+          path: '/' + target,
+          scope: keyScope ? '/' + keyScope : '/',
           total: entries.length,
           truncated: entries.length > limit,
           files: entries.slice(0, limit).map(e => ({ path: e.path, name: e.name, size: e.size, uploaded: e.uploaded || null }))
         });
       }
       if (path === '/api/v1/download') {
+        if (!agentKeyCan(keyRecord, 'read')) return agentKeyReadOnlyError();
         const p = url.searchParams.get('path');
         if (!p) return jsonResponse({ ok: false, error: 'missing path' }, 400);
         const clean = assertVirtualPath(p);
+        if (!agentKeyPathAllowed(keyRecord, clean)) return denyScope(clean);
         if (await getFolderEntry(env, clean)) {
           return zipDownloadResponse(env, R2, [clean], virtualPathName(clean) || 'folder');
         }
         return storedVirtualFileResponse(request, R2, p, env);
       }
       if (path === '/api/v1/upload' && request.method === 'PUT') {
+        if (!agentKeyCan(keyRecord, 'write')) return denyWrite();
         const p = url.searchParams.get('path');
         if (!p) return jsonResponse({ ok: false, error: 'missing path' }, 400);
         const cleanPath = assertVirtualPath(p);
+        if (!agentKeyPathAllowed(keyRecord, cleanPath)) return denyScope(cleanPath);
         const mime = getMimeType(p);
         const storageKey = await createStorageKeyForPath(env, R2, cleanPath, 'file');
         const object = await R2.put(storageKey, request.body, { httpMetadata: { contentType: mime } });
@@ -7782,16 +7875,24 @@ export default {
         return jsonResponse({ ok: true, path: cleanPath });
       }
       if (path === '/api/v1/mkdir' && request.method === 'POST') {
+        if (!agentKeyCan(keyRecord, 'write')) return denyWrite();
         const body = await request.json().catch(() => ({}));
         if (!body.path) return jsonResponse({ ok: false, error: 'missing path' }, 400);
-        await putFolderEntry(env, body.path);
-        return jsonResponse({ ok: true, path: body.path });
+        const cleanDir = assertVirtualPath(body.path);
+        if (!agentKeyPathAllowed(keyRecord, cleanDir)) return denyScope(cleanDir);
+        await putFolderEntry(env, cleanDir);
+        return jsonResponse({ ok: true, path: cleanDir });
       }
       if (path === '/api/v1/rename' && request.method === 'POST') {
+        if (!agentKeyCan(keyRecord, 'write')) return denyWrite();
         const body = await request.json().catch(() => ({}));
         if (!body.from || !body.to) return jsonResponse({ ok: false, error: 'missing from/to' }, 400);
+        const fromPath = assertVirtualPath(body.from);
+        const toPath = assertVirtualPath(body.to);
+        if (!agentKeyPathAllowed(keyRecord, fromPath)) return denyScope(fromPath);
+        if (!agentKeyPathAllowed(keyRecord, toPath)) return denyScope(toPath);
         try {
-          await moveVirtualPath(env, R2, body.from, body.to);
+          await moveVirtualPath(env, R2, fromPath, toPath);
           return jsonResponse({ ok: true });
         } catch (err) {
           const message = err?.message || 'rename failed';
@@ -7799,16 +7900,23 @@ export default {
         }
       }
       if (path === '/api/v1/delete' && request.method === 'DELETE') {
+        if (!agentKeyCan(keyRecord, 'write')) return denyWrite();
         const p = url.searchParams.get('path');
         if (!p) return jsonResponse({ ok: false, error: 'missing path' }, 400);
-        await deleteVirtualPath(env, R2, p, ctx);
-        return jsonResponse({ ok: true, path: p });
+        const clean = assertVirtualPath(p);
+        if (!agentKeyPathAllowed(keyRecord, clean)) return denyScope(clean);
+        await deleteVirtualPath(env, R2, clean, ctx);
+        return jsonResponse({ ok: true, path: clean });
       }
       if (path === '/api/v1/delete-batch' && request.method === 'POST') {
+        if (!agentKeyCan(keyRecord, 'write')) return denyWrite();
         const body = await request.json().catch(() => ({}));
         const paths = Array.isArray(body.paths) ? body.paths.filter(Boolean) : [];
         if (!paths.length) return jsonResponse({ ok: false, error: 'missing paths' }, 400);
-        const result = await deleteMultipleVirtualPaths(env, R2, paths, ctx);
+        const cleaned = paths.map(p => assertVirtualPath(p));
+        const outOfScope = cleaned.filter(p => !agentKeyPathAllowed(keyRecord, p));
+        if (outOfScope.length) return denyScope(outOfScope[0]);
+        const result = await deleteMultipleVirtualPaths(env, R2, cleaned, ctx);
         return jsonResponse({ ok: true, ...result });
       }
       return jsonResponse({ ok: false, error: 'unknown endpoint: ' + path }, 404);
@@ -8023,7 +8131,13 @@ export default {
     if (path === '/api/agent-keys' && request.method === 'POST') {
       if (!isSameOriginRequest(request)) return csrfErrorResponse();
       const body = await request.json().catch(() => ({}));
-      const created = await createAgentKey(env, body.name);
+      let scope = '';
+      try {
+        scope = assertVirtualPath(body.scope || '', { allowRoot: true });
+      } catch (_) {
+        return jsonResponse({ ok: false, error: 'invalid scope' }, 400);
+      }
+      const created = await createAgentKey(env, body.name, { scope: scope, permissions: body.permissions });
       return jsonResponse({ ok: true, key: created.rawKey, record: agentKeyPublic(created.record) });
     }
     if (path === '/api/agent-keys' && request.method === 'DELETE') {
