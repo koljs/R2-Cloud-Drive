@@ -500,6 +500,7 @@ function renderHTML(content, title = 'R2 云盘') {
   }
   #shareModal .modal { max-width: 720px; max-height: calc(100dvh - 48px); display: flex; flex-direction: column; }
   #shareModal .modal-body { overflow-y: auto; min-height: 0; }
+  #settingsModal .modal-body { overflow-y: auto; max-height: min(62vh, 540px); }
   #shareModal .modal-header, #shareModal .modal-footer { flex-shrink: 0; }
   #shareModal .share-records { max-height: none; overflow: visible; }
   #shareModal .share-record-meta { overflow-wrap: anywhere; }
@@ -3345,7 +3346,6 @@ function logout() { fetch('/api/logout', { method: 'POST', headers: CSRF_HEADER 
 // ── Version Check ──
 const CURRENT_VERSION = '1.2.2';
 const CURRENT_VERSION_CODE = 122;
-const VERSION_CHECK_URL = 'https://raw.githubusercontent.com/koljs/R2-Cloud-Drive/refs/heads/main/version.json';
 const VERSION_CHECK_INTERVAL = 30 * 60 * 1000; // 30 minutes between auto checks
 
 async function checkVersionUpdate(force = false) {
@@ -3365,17 +3365,22 @@ async function checkVersionUpdate(force = false) {
 
   if (tooltipBody) tooltipBody.textContent = '正在检查更新...';
 
+  // 走服务端代理（/api/version-check），避免浏览器直连 GitHub 在部分网络下挂起
   try {
-    const res = await fetch(VERSION_CHECK_URL, { cache: 'no-cache' });
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 8000);
+    const res = await fetch('/api/version-check', { cache: 'no-store', signal: ctrl.signal });
+    clearTimeout(timer);
     if (!res.ok) throw new Error('HTTP ' + res.status);
-    const data = await res.json();
+    const payload = await res.json();
+    if (!payload.ok || !payload.data) throw new Error(payload.error || 'bad payload');
     const now = Date.now();
     sessionStorage.setItem('r2versionLastCheck', String(now));
-    sessionStorage.setItem('r2versionCached', JSON.stringify(data));
-    applyVersionResult(data, now);
+    sessionStorage.setItem('r2versionCached', JSON.stringify(payload.data));
+    applyVersionResult(payload.data, now);
   } catch (err) {
-    console.warn('[versionCheck] fetch failed:', err.message || err);
-    if (tooltipBody) tooltipBody.textContent = '无法获取最新版本信息，请检查网络连接。点击此处重试。';
+    console.warn('[versionCheck] failed:', err.message || err);
+    if (tooltipBody) tooltipBody.textContent = '无法获取最新版本信息（网络原因或上游不可用）。点击版本号可重试。';
   }
 }
 
@@ -6801,6 +6806,8 @@ function buildSkillZipResponse(origin) {
 }
 
 const MAX_ZIP_FILES = 1000;
+// 版本检查上游（服务端 /api/version-check 代理用）
+const UPSTREAM_VERSION_URL = 'https://raw.githubusercontent.com/HandsomeMJZ/R2-Cloud-Drive/refs/heads/main/version.json';
 
 function openVirtualFileContent(env, R2, entry) {
   return (async () => {
@@ -7753,6 +7760,20 @@ export default {
     }
 
     // ── API 密钥管理（Agent 接入，会话鉴权）──
+    if (path === '/api/version-check' && request.method === 'GET') {
+      // 服务端代理版本检查：浏览器直连 raw.githubusercontent.com 在部分网络下会永久挂起
+      try {
+        const ctrl = new AbortController();
+        const timer = setTimeout(() => ctrl.abort(), 6000);
+        const res = await fetch(UPSTREAM_VERSION_URL, { cache: 'no-store', signal: ctrl.signal });
+        clearTimeout(timer);
+        if (!res.ok) return jsonResponse({ ok: false, error: 'upstream HTTP ' + res.status }, 502);
+        const data = await res.json();
+        return jsonResponse({ ok: true, data });
+      } catch (err) {
+        return jsonResponse({ ok: false, error: 'upstream fetch failed' }, 502);
+      }
+    }
     if (path === '/api/agent-keys' && request.method === 'GET') {
       return jsonResponse({ ok: true, keys: await listAgentKeys(env) });
     }
