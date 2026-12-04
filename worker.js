@@ -3198,7 +3198,7 @@ function renderAgentKeys() {
   list.innerHTML = agentKeysCache.map(k => {
     const status = k.revoked ? '<span style="color:var(--error,#B3261E)">已吊销</span>' : '<span style="color:var(--primary)">有效</span>';
     const lastUsed = k.lastUsedAt ? new Date(k.lastUsedAt).toLocaleString('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' }) : '从未使用';
-    const btn = k.revoked ? '' : '<button class="btn-outlined" onclick="revokeAgentKey(\'' + escapeHtml(k.id) + '\')">吊销</button>';
+    const btn = k.revoked ? '' : '<button class="btn-outlined" onclick="revokeAgentKey(\\'' + escapeHtml(k.id) + '\\')">吊销</button>';
     return '<div style="display:flex;align-items:center;gap:8px;padding:6px 0;border-bottom:1px solid var(--outline-variant,rgba(128,128,128,.2))">'
       + '<div style="flex:1;min-width:0"><div>' + escapeHtml(k.name) + ' <span style="opacity:.6;font-family:monospace;font-size:11px">' + escapeHtml(k.prefix) + '…</span></div>'
       + '<div style="font-size:11px;opacity:.6">' + status + ' · 最后使用：' + lastUsed + '</div></div>'
@@ -3480,10 +3480,29 @@ function renderLoginPage(error = '', siteTitle = 'R2 云盘', cloudIconUrl = '',
 <script>
 function login() {
   const pwd = document.getElementById('pwd').value;
-  fetch('/api/login', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({password: pwd}) })
-    .then(r => r.json()).then(d => {
-      if (d.ok) location.href = '/'; else document.getElementById('loginError').textContent = '密码错误，请重试';
-    });
+  const errEl = document.getElementById('loginError');
+  const btn = document.querySelector('.login-btn');
+  if (btn) { btn.disabled = true; btn.textContent = '登录中...'; }
+  if (errEl) errEl.textContent = '';
+  fetch('/api/login', { method: 'POST', headers: {'Content-Type':'application/json'}, credentials: 'same-origin', body: JSON.stringify({password: pwd}) })
+    .then(r => r.text().then(t => ({ status: r.status, text: t })))
+    .then(({ status, text }) => {
+      let d = null;
+      try { d = JSON.parse(text); } catch (e) { d = null; }
+      if (d && d.ok) {
+        location.replace('/');
+        return;
+      }
+      if (d && d.ok === false) {
+        if (errEl) errEl.textContent = '密码错误，请重试';
+      } else {
+        if (errEl) errEl.textContent = '登录异常（HTTP ' + status + '）。若反复出现，请尝试关闭浏览器的"云加速/省流"后重试。';
+      }
+    })
+    .catch(err => {
+      if (errEl) errEl.textContent = '网络请求失败：' + (err && err.message ? err.message : '未知错误') + '。请检查网络或尝试更换浏览器。';
+    })
+    .finally(() => { if (btn) { btn.disabled = false; btn.textContent = '登录'; } });
 }
 </script>
 `, siteTitle + ' - 登录');
