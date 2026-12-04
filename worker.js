@@ -3272,7 +3272,7 @@ function logout() { fetch('/api/logout', { method: 'POST', headers: CSRF_HEADER 
 // ── Version Check ──
 const CURRENT_VERSION = '1.2.2';
 const CURRENT_VERSION_CODE = 122;
-const VERSION_CHECK_URL = 'https://raw.githubusercontent.com/HandsomeMJZ/R2-Cloud-Drive/refs/heads/main/version.json';
+const VERSION_CHECK_URL = 'https://raw.githubusercontent.com/koljs/R2-Cloud-Drive/refs/heads/main/version.json';
 const VERSION_CHECK_INTERVAL = 30 * 60 * 1000; // 30 minutes between auto checks
 
 async function checkVersionUpdate(force = false) {

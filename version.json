@@ -3,5 +3,5 @@
   "versionCode": 122,
   "releaseDate": "2026-12-03",
   "releaseNotes": "修复分享管理渲染错误（前端缺失 formatDate）与多选/文件夹下载问题。",
-  "downloadUrl": "https://github.com/HandsomeMJZ/R2-Cloud-Drive"
+  "downloadUrl": "https://github.com/koljs/R2-Cloud-Drive"
 }
