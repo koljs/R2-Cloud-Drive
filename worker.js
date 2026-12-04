@@ -3168,9 +3168,23 @@ function applyUiTheme(theme) {
 }
 function openSettings() {
   document.getElementById('settingsModal')?.classList.add('open');
+  switchSettingsTab('appearance');
   refreshBgPreview();
   fillAgentPrompt();
-  loadAgentKeys();
+}
+function switchSettingsTab(name) {
+  const appearance = document.getElementById('settingsTab-appearance');
+  const apikeys = document.getElementById('settingsTab-apikeys');
+  if (!appearance || !apikeys) return;
+  appearance.style.display = name === 'apikeys' ? 'none' : '';
+  apikeys.style.display = name === 'apikeys' ? '' : 'none';
+  document.querySelectorAll('#settingsModal .settings-tab').forEach(btn => {
+    const on = btn.dataset.tab === name;
+    btn.style.background = on ? 'var(--primary)' : '';
+    btn.style.color = on ? 'var(--on-primary,#fff)' : '';
+    btn.style.borderColor = on ? 'var(--primary)' : '';
+  });
+  if (name === 'apikeys') loadAgentKeys();
 }
 function closeSettings() { document.getElementById('settingsModal')?.classList.remove('open'); }
 
@@ -3465,11 +3479,13 @@ function renderLoginPage(error = '', siteTitle = 'R2 云盘', cloudIconUrl = '',
       <h1 class="login-title">${siteTitle}</h1>
       <p class="login-sub">安全访问您的云端文件</p>
     </div>
-    <label class="field-label" for="pwd">访问密码</label>
-    <input class="text-field" id="pwd" type="password" placeholder="请输入密码" autofocus
-      onkeydown="if(event.key==='Enter')login()">
-        <p class="login-error" id="loginError">${error}</p>
-    <button class="login-btn" onclick="login()">登录</button>
+    <form method="POST" action="/api/login" style="display:contents" onsubmit="this.querySelector('.login-btn').textContent='登录中...'">
+      <input type="hidden" name="redirect" value="1">
+      <label class="field-label" for="pwd">访问密码</label>
+      <input class="text-field" id="pwd" name="password" type="password" placeholder="请输入密码" autofocus autocomplete="current-password">
+      <p class="login-error" id="loginError">${error}</p>
+      <button class="login-btn" type="submit">登录</button>
+    </form>
     <div style="margin-top:24px;font-size:13px;color:var(--on-surface-variant)">
       <a href="/shared" style="color:var(--primary);text-decoration:none;display:flex;align-items:center;justify-content:center;gap:4px">
         <span class="material-icons-round" style="font-size:16px">folder_shared</span> 访问共享文件夹
@@ -3477,34 +3493,6 @@ function renderLoginPage(error = '', siteTitle = 'R2 云盘', cloudIconUrl = '',
     </div>
   </div>
 </div>
-<script>
-function login() {
-  const pwd = document.getElementById('pwd').value;
-  const errEl = document.getElementById('loginError');
-  const btn = document.querySelector('.login-btn');
-  if (btn) { btn.disabled = true; btn.textContent = '登录中...'; }
-  if (errEl) errEl.textContent = '';
-  fetch('/api/login', { method: 'POST', headers: {'Content-Type':'application/json'}, credentials: 'same-origin', body: JSON.stringify({password: pwd}) })
-    .then(r => r.text().then(t => ({ status: r.status, text: t })))
-    .then(({ status, text }) => {
-      let d = null;
-      try { d = JSON.parse(text); } catch (e) { d = null; }
-      if (d && d.ok) {
-        location.replace('/');
-        return;
-      }
-      if (d && d.ok === false) {
-        if (errEl) errEl.textContent = '密码错误，请重试';
-      } else {
-        if (errEl) errEl.textContent = '登录异常（HTTP ' + status + '）。若反复出现，请尝试关闭浏览器的"云加速/省流"后重试。';
-      }
-    })
-    .catch(err => {
-      if (errEl) errEl.textContent = '网络请求失败：' + (err && err.message ? err.message : '未知错误') + '。请检查网络或尝试更换浏览器。';
-    })
-    .finally(() => { if (btn) { btn.disabled = false; btn.textContent = '登录'; } });
-}
-</script>
 `, siteTitle + ' - 登录');
 }
 
@@ -4084,8 +4072,8 @@ function renderDrivePage(folders, files, currentPath, siteTitle, cloudIconUrl = 
     <button class="icon-btn" title="分享管理" onclick="openShareManager()">
       <span class="material-icons-round">ios_share</span>
     </button>
-    <button class="icon-btn" title="界面设置" onclick="openSettings()">
-      <span class="material-icons-round">palette</span>
+    <button class="icon-btn" title="设置" onclick="openSettings()">
+      <span class="material-icons-round">settings</span>
     </button>
     <button class="icon-btn" title="刷新" onclick="location.reload()">
       <span class="material-icons-round">refresh</span>
@@ -4112,7 +4100,7 @@ function renderDrivePage(folders, files, currentPath, siteTitle, cloudIconUrl = 
         <span class="material-icons-round">ios_share</span> 分享管理
       </button>
       <button class="sidebar-item" onclick="openSettings()">
-        <span class="material-icons-round">palette</span> 界面设置
+        <span class="material-icons-round">settings</span> 设置
       </button>
     </div>
     <div class="sidebar-divider"></div>
@@ -4434,38 +4422,45 @@ function renderDrivePage(folders, files, currentPath, siteTitle, cloudIconUrl = 
   <div class="modal">
     <div class="modal-header">
       <span class="material-icons-round" style="color:var(--primary)">palette</span>
-      <span class="modal-title">界面设置</span>
+      <span class="modal-title">设置</span>
     </div>
     <div class="modal-body">
-      <label class="field-label" for="uiThemeSelect">界面风格</label>
-      <select class="text-field" id="uiThemeSelect" onchange="saveUiTheme(this.value)">
-        <option value="default">默认</option>
-        <option value="hollow">By Hollow_Lie</option>
-      </select>
-      <div class="share-hint" style="margin-bottom:16px">默认保持原本 Material 风格；By Hollow_Lie 启用 pull.js 的毛玻璃卡片、圆形选择器和悬浮操作岛。</div>
-      <label class="field-label">自定义壁纸</label>
-      <div class="bg-preview empty" id="bgPreview">尚未设置自定义壁纸</div>
-      <input type="file" id="bgFileInput" accept="image/*" style="display:none" onchange="handleBgFileInput(event)">
-      <div class="settings-actions">
-        <button class="btn-outlined" onclick="document.getElementById('bgFileInput').click()"><span class="material-icons-round">image</span> 选择图片</button>
-        <button class="btn-outlined" onclick="clearDriveBackground()"><span class="material-icons-round">hide_image</span> 清除壁纸</button>
+      <div class="settings-tabs" style="display:flex;gap:8px;margin-bottom:16px">
+        <button type="button" class="btn-outlined settings-tab active" data-tab="appearance" onclick="switchSettingsTab('appearance')" style="flex:1"><span class="material-icons-round" style="font-size:16px;vertical-align:-3px">palette</span> 外观</button>
+        <button type="button" class="btn-outlined settings-tab" data-tab="apikeys" onclick="switchSettingsTab('apikeys')" style="flex:1"><span class="material-icons-round" style="font-size:16px;vertical-align:-3px">key</span> API 密钥</button>
       </div>
-      <div class="share-hint">图片会保存到当前 R2 桶，最大 8MB。建议使用 16:9 横图。</div>
-      <div style="border-top:1px solid var(--outline-variant,rgba(128,128,128,.25));margin:18px 0 14px"></div>
-      <label class="field-label"><span class="material-icons-round" style="font-size:16px;vertical-align:-3px">key</span> API 密钥（AI Agent 接入）</label>
-      <div id="agentKeyList" style="max-height:180px;overflow:auto;margin-bottom:10px"></div>
-      <div class="settings-actions">
-        <input class="text-field" id="agentKeyName" type="text" placeholder="密钥名称（如：工作助手）" style="flex:1;min-width:0">
-        <button class="btn-outlined" onclick="createAgentKey()"><span class="material-icons-round">add</span> 创建</button>
+      <div id="settingsTab-appearance">
+        <label class="field-label" for="uiThemeSelect">界面风格</label>
+        <select class="text-field" id="uiThemeSelect" onchange="saveUiTheme(this.value)">
+          <option value="default">默认</option>
+          <option value="hollow">By Hollow_Lie</option>
+        </select>
+        <div class="share-hint" style="margin-bottom:16px">默认保持原本 Material 风格；By Hollow_Lie 启用 pull.js 的毛玻璃卡片、圆形选择器和悬浮操作岛。</div>
+        <label class="field-label">自定义壁纸</label>
+        <div class="bg-preview empty" id="bgPreview">尚未设置自定义壁纸</div>
+        <input type="file" id="bgFileInput" accept="image/*" style="display:none" onchange="handleBgFileInput(event)">
+        <div class="settings-actions">
+          <button class="btn-outlined" onclick="document.getElementById('bgFileInput').click()"><span class="material-icons-round">image</span> 选择图片</button>
+          <button class="btn-outlined" onclick="clearDriveBackground()"><span class="material-icons-round">hide_image</span> 清除壁纸</button>
+        </div>
+        <div class="share-hint">图片会保存到当前 R2 桶，最大 8MB。建议使用 16:9 横图。</div>
       </div>
-      <div id="agentKeyNewWrap" style="display:none;margin-top:10px;padding:10px;border:1px solid var(--outline-variant,rgba(128,128,128,.3));border-radius:8px">
-        <div class="share-hint" style="margin-bottom:6px">⚠️ 密钥仅显示一次，请立即复制保存：</div>
-        <div id="agentKeyNewValue" style="word-break:break-all;user-select:all;font-family:monospace;font-size:12px;padding:6px;background:var(--surface-variant,rgba(128,128,128,.1));border-radius:6px"></div>
-        <button class="btn-outlined" style="margin-top:8px" onclick="copyAgentKeyOnce()"><span class="material-icons-round">content_copy</span> 复制密钥</button>
+      <div id="settingsTab-apikeys" style="display:none">
+        <label class="field-label"><span class="material-icons-round" style="font-size:16px;vertical-align:-3px">key</span> API 密钥（AI Agent 接入）</label>
+        <div id="agentKeyList" style="max-height:180px;overflow:auto;margin-bottom:10px"></div>
+        <div class="settings-actions">
+          <input class="text-field" id="agentKeyName" type="text" placeholder="密钥名称（如：工作助手）" style="flex:1;min-width:0">
+          <button class="btn-outlined" onclick="createAgentKey()"><span class="material-icons-round">add</span> 创建</button>
+        </div>
+        <div id="agentKeyNewWrap" style="display:none;margin-top:10px;padding:10px;border:1px solid var(--outline-variant,rgba(128,128,128,.3));border-radius:8px">
+          <div class="share-hint" style="margin-bottom:6px">⚠️ 密钥仅显示一次，请立即复制保存：</div>
+          <div id="agentKeyNewValue" style="word-break:break-all;user-select:all;font-family:monospace;font-size:12px;padding:6px;background:var(--surface-variant,rgba(128,128,128,.1));border-radius:6px"></div>
+          <button class="btn-outlined" style="margin-top:8px" onclick="copyAgentKeyOnce()"><span class="material-icons-round">content_copy</span> 复制密钥</button>
+        </div>
+        <div class="share-hint" style="margin-top:14px">让 AI 助手（如 WorkBuddy）接入云盘：创建一枚密钥，然后把下面的话术和密钥一起发给它。</div>
+        <div id="agentPromptBox" style="word-break:break-all;font-size:12px;white-space:pre-wrap;padding:8px;background:var(--surface-variant,rgba(128,128,128,.1));border-radius:6px;max-height:110px;overflow:auto"></div>
+        <button class="btn-outlined" style="margin-top:8px" onclick="copyAgentPrompt()"><span class="material-icons-round">content_copy</span> 复制接入话术</button>
       </div>
-      <div class="share-hint" style="margin-top:14px">让 AI 助手（如 WorkBuddy）接入云盘：创建一枚密钥，然后把下面的话术和密钥一起发给它。</div>
-      <div id="agentPromptBox" style="word-break:break-all;font-size:12px;white-space:pre-wrap;padding:8px;background:var(--surface-variant,rgba(128,128,128,.1));border-radius:6px;max-height:110px;overflow:auto"></div>
-      <button class="btn-outlined" style="margin-top:8px" onclick="copyAgentPrompt()"><span class="material-icons-round">content_copy</span> 复制接入话术</button>
     </div>
     <div class="modal-footer">
       <button class="btn-outlined" onclick="closeSettings()">关闭</button>
@@ -6716,7 +6711,7 @@ function buildAgentSkillMarkdown(origin) {
     '',
     '- API 地址（Base URL）：' + origin,
     '- 认证方式：所有 /api/v1/* 请求必须携带请求头 `X-API-Key: <用户的 API Key>`（也接受 `Authorization: Bearer <key>`）',
-    '- API Key 由用户在云盘"界面设置 → API 密钥"中创建后提供给你（通常已在对话中给出）。若还没有，请提示用户去创建并向你提供。',
+    '- API Key 由用户在云盘"设置 → API 密钥"中创建后提供给你（通常已在对话中给出）。若还没有，请提示用户去创建并向你提供。',
     '',
     '## 接口列表',
     '',
@@ -7380,18 +7375,38 @@ export default {
 
         // ── Auth endpoints ──
     if (path === '/login') {
-      if (request.method === 'GET') return new Response(renderLoginPage('', siteTitle, cloudIconUrl, loginBackgroundUrl), { headers: { 'Content-Type': 'text/html;charset=UTF-8' } });
+      if (request.method === 'GET') {
+        const loginError = url.searchParams.get('error') === 'wrong' ? '密码错误，请重试' : '';
+        return new Response(renderLoginPage(loginError, siteTitle, cloudIconUrl, loginBackgroundUrl), { headers: { 'Content-Type': 'text/html;charset=UTF-8' } });
+      }
     }
 
     if (path === '/api/login' && request.method === 'POST') {
       if (!env.ACCESS_PASSWORD) return Response.json({ ok: true });
-      const { password } = await request.json().catch(() => ({}));
-      if (password !== env.ACCESS_PASSWORD) return Response.json({ ok: false });
+      const contentType = request.headers.get('Content-Type') || '';
+      const isForm = contentType.includes('application/x-www-form-urlencoded') || contentType.includes('multipart/form-data');
+      let password = '';
+      if (isForm) {
+        const form = await request.formData().catch(() => null);
+        password = String((form && form.get('password')) || '');
+      } else {
+        const body = await request.json().catch(() => ({}));
+        password = String(body.password || '');
+      }
       const token = await generateToken(password, env.ACCESS_PASSWORD);
+      if (password !== env.ACCESS_PASSWORD) {
+        if (isForm) return new Response(null, { status: 303, headers: { 'Location': '/login?error=wrong' } });
+        return Response.json({ ok: false });
+      }
+      const setCookie = `${SESSION_COOKIE}=${encodeURIComponent(token)}; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age=${SESSION_DURATION / 1000}`;
+      if (isForm) {
+        // 原生表单导航 + 303 重定向：Set-Cookie 保存率远高于 fetch（兼容国产浏览器内核）
+        return new Response(null, { status: 303, headers: { 'Location': '/', 'Set-Cookie': setCookie } });
+      }
       return new Response(JSON.stringify({ ok: true }), {
         headers: {
           'Content-Type': 'application/json',
-          'Set-Cookie': `${SESSION_COOKIE}=${encodeURIComponent(token)}; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age=${SESSION_DURATION / 1000}`
+          'Set-Cookie': setCookie
         }
       });
     }
@@ -7516,7 +7531,7 @@ export default {
     // ── Agent API v1（X-API-Key 认证）──
     if (path.startsWith('/api/v1/')) {
       if (!await authenticateAgentKey(request, env)) {
-        return jsonResponse({ ok: false, error: 'invalid or missing API key. Use header: X-API-Key: <key>（在云盘"界面设置 → API 密钥"中创建）' }, 401);
+        return jsonResponse({ ok: false, error: 'invalid or missing API key. Use header: X-API-Key: <key>（在云盘"设置 → API 密钥"中创建）' }, 401);
       }
       if (path === '/api/v1/list') {
         const p = url.searchParams.get('path') || '';
