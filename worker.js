@@ -3209,15 +3209,39 @@ function renderAgentKeys() {
     list.innerHTML = '<div class="share-record-empty">还没有 API 密钥，创建一枚给 AI 助手使用</div>';
     return;
   }
-  list.innerHTML = agentKeysCache.map(k => {
-    const status = k.revoked ? '<span style="color:var(--error,#B3261E)">已吊销</span>' : '<span style="color:var(--primary)">有效</span>';
-    const lastUsed = k.lastUsedAt ? new Date(k.lastUsedAt).toLocaleString('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' }) : '从未使用';
-    const btn = k.revoked ? '' : '<button class="btn-outlined" onclick="revokeAgentKey(\\'' + escapeHtml(k.id) + '\\')">吊销</button>';
-    return '<div style="display:flex;align-items:center;gap:8px;padding:6px 0;border-bottom:1px solid var(--outline-variant,rgba(128,128,128,.2))">'
-      + '<div style="flex:1;min-width:0"><div>' + escapeHtml(k.name) + ' <span style="opacity:.6;font-family:monospace;font-size:11px">' + escapeHtml(k.prefix) + '…</span></div>'
-      + '<div style="font-size:11px;opacity:.6">' + status + ' · 最后使用：' + lastUsed + '</div></div>'
-      + btn + '</div>';
-  }).join('');
+  const fmt = v => v ? new Date(v).toLocaleString('zh-CN', { year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' }) : '';
+  const row = (k) => {
+    const id = escapeHtml(k.id);
+    const danger = 'style="height:30px;padding:0 10px;font-size:12px;color:var(--error,#B3261E);border-color:var(--error,#B3261E)"';
+    const normal = 'style="height:30px;padding:0 10px;font-size:12px"';
+    const actions = k.revoked
+      ? '<button class="btn-outlined" ' + danger + ' onclick="removeAgentKey(\\'' + id + '\\')">删除</button>'
+      : '<button class="btn-outlined" ' + normal + ' onclick="revokeAgentKey(\\'' + id + '\\')">吊销</button>'
+        + '<button class="btn-outlined" ' + danger + ' onclick="removeAgentKey(\\'' + id + '\\')">删除</button>';
+    const meta = (k.revoked ? '已吊销' : '有效') + ' · 创建 ' + fmt(k.createdAt) + ' · ' + (k.lastUsedAt ? '最后使用 ' + fmt(k.lastUsedAt) : '从未使用');
+    return '<div style="display:flex;align-items:center;gap:10px;padding:10px 12px;margin-bottom:8px;border:1px solid var(--outline);border-radius:10px;'
+      + (k.revoked ? 'opacity:.62;background:var(--background)' : 'background:var(--surface)') + '">'
+      + '<span class="material-icons-round" style="font-size:20px;flex-shrink:0;color:' + (k.revoked ? 'var(--on-surface-variant)' : 'var(--primary)') + '">vpn_key</span>'
+      + '<div style="flex:1;min-width:0">'
+      + '<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">'
+      + '<span style="font-weight:500;font-size:14px">' + escapeHtml(k.name) + '</span>'
+      + '<code style="font-size:11px;opacity:.65">' + escapeHtml(k.prefix) + '…</code></div>'
+      + '<div style="font-size:11px;opacity:.68;margin-top:3px;display:flex;align-items:center;gap:5px">'
+      + '<span style="display:inline-block;width:6px;height:6px;border-radius:50%;flex-shrink:0;background:' + (k.revoked ? 'var(--error,#B3261E)' : '#1E8E3E') + '"></span>'
+      + escapeHtml(meta) + '</div></div>'
+      + '<div style="display:flex;gap:6px;flex-shrink:0">' + actions + '</div></div>';
+  };
+  const active = agentKeysCache.filter(k => !k.revoked);
+  const revoked = agentKeysCache.filter(k => k.revoked);
+  let html = active.map(row).join('');
+  if (!active.length) html = '<div class="share-record-empty" style="padding:6px 0 10px">暂无有效密钥</div>';
+  if (revoked.length) {
+    html += '<div style="display:flex;align-items:center;justify-content:space-between;margin:12px 0 8px">'
+      + '<span style="font-size:12px;opacity:.6">已吊销（' + revoked.length + '）</span>'
+      + '<button class="btn-text" style="font-size:12px;height:26px" onclick="purgeRevokedKeys()">一键清理</button></div>'
+      + revoked.map(row).join('');
+  }
+  list.innerHTML = html;
 }
 async function createAgentKey() {
   const input = document.getElementById('agentKeyName');
@@ -3248,6 +3272,25 @@ async function revokeAgentKey(id) {
     showSnackbar('密钥已吊销');
     await loadAgentKeys();
   } catch (err) { showSnackbar('吊销失败：' + (err.message || '网络错误')); }
+}
+async function removeAgentKey(id) {
+  if (!window.confirm('删除后不可恢复，使用该密钥的 AI Agent 将立即断开。确定删除？')) return;
+  try {
+    const res = await fetch('/api/agent-keys?id=' + encodeURIComponent(id) + '&hard=1', { method: 'DELETE', headers: CSRF_HEADER });
+    if (!res.ok) throw new Error('HTTP ' + res.status);
+    showSnackbar('密钥已删除');
+    await loadAgentKeys();
+  } catch (err) { showSnackbar('删除失败：' + (err.message || '网络错误')); }
+}
+async function purgeRevokedKeys() {
+  if (!window.confirm('清理全部已吊销密钥？此操作不可恢复。')) return;
+  try {
+    const res = await fetch('/api/agent-keys?revoked=1&hard=1', { method: 'DELETE', headers: CSRF_HEADER });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || ('HTTP ' + res.status));
+    showSnackbar('已清理 ' + (data.removed || 0) + ' 条');
+    await loadAgentKeys();
+  } catch (err) { showSnackbar('清理失败：' + (err.message || '网络错误')); }
 }
 function fillAgentPrompt(key) {
   const box = document.getElementById('agentPromptBox');
@@ -5224,6 +5267,24 @@ async function revokeAgentKey(env, id) {
   record.revoked = true;
   await kvPutJson(env, key, record);
   return true;
+}
+
+async function deleteAgentKey(env, id) {
+  const key = AGENT_KEY_PREFIX + String(id || '');
+  const record = await kvGetJson(env, key);
+  if (!record) return false;
+  await kvDelete(env, key);
+  return true;
+}
+
+async function purgeRevokedAgentKeys(env) {
+  const keys = await kvListKeys(env, AGENT_KEY_PREFIX);
+  let removed = 0;
+  for (const k of keys) {
+    const record = await kvGetJson(env, k);
+    if (record && record.revoked) { await kvDelete(env, k); removed++; }
+  }
+  return removed;
 }
 
 async function authenticateAgentKey(request, env) {
@@ -7822,8 +7883,16 @@ export default {
     }
     if (path === '/api/agent-keys' && request.method === 'DELETE') {
       if (!isSameOriginRequest(request)) return csrfErrorResponse();
+      if (url.searchParams.get('revoked') === '1') {
+        const removed = await purgeRevokedAgentKeys(env);
+        return jsonResponse({ ok: true, removed });
+      }
       const id = url.searchParams.get('id') || '';
       if (!id) return jsonResponse({ ok: false, error: 'missing id' }, 400);
+      if (url.searchParams.get('hard') === '1') {
+        const ok = await deleteAgentKey(env, id);
+        return jsonResponse({ ok }, ok ? 200 : 404);
+      }
       const ok = await revokeAgentKey(env, id);
       return jsonResponse({ ok }, ok ? 200 : 404);
     }
