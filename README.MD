@@ -206,11 +206,12 @@
 
 `/api/download` 支持 `Range`、`ETag` / `If-Range`，所有下载响应统一带 `Content-Disposition: attachment`，不再在页面内用 `showSaveFilePicker` 分段保存。
 
-网页端下载行为（v1.3.0）：
+网页端下载行为（v1.3.2）：
 
-- 所有文件下载都交给浏览器原生下载管理器，浏览器下载面板中可见任务和进度；云盘界面内的「传输中心」同步保留下载任务记录与入口。
-- 小于 64 MiB 的文件直接以 `<a download>` 触发原生下载。
-- 大于等于 64 MiB 的文件自动通过下载加速 Service Worker（`/sw.js`）接力：SW 把一次大下载拆成多个 64 MiB 的 Range 子请求转发给 `/api/download`，规避 Workers 免费版单次请求子请求数限制。需要页面处于 HTTPS 或 localhost 环境，且首次打开页面后等待 SW 接管（状态栏会提示是否走了加速通道）。
+- 所有文件下载都交给浏览器原生下载管理器，浏览器下载面板中可见任务和进度；云盘界面内的「传输中心」同步显示下载任务、实时进度与速度。
+- 小于 64 MiB 的文件直接以 `<a download>` 触发原生下载，传输中心显示为「浏览器下载」，暂停/取消请在浏览器下载管理器中操作。
+- 大于等于 64 MiB 的文件自动通过下载加速 Service Worker（`/sw.js`）接力：SW 把一次大下载拆成多个 64 MiB 的 Range 子请求转发给 `/api/download`，规避 Workers 免费版单次请求子请求数限制；同时把已传输字节、速度回报给传输中心，并支持在传输中心**暂停 / 继续 / 取消 / 重试**（取消会真正中止浏览器下载并释放上游连接）。需要页面处于 HTTPS 或 localhost 环境，且首次打开页面后等待 SW 接管（状态栏会提示是否走了加速通道）。
+- 左侧导航区独立滚动，底部容量卡片始终固定在侧边栏底部，新增菜单项不会再把容量信息挤出屏幕。
 - 分布式文件按 manifest 顺序逐段拼接：服务端内部仍按 `DOWNLOAD_RANGE_SIZE_MB`（默认 32 MiB）小段读取节点分片并校验长度。
 - 服务端拼接使用 Workers 原生流桥接（`FixedLengthStream` / `IdentityTransformStream`），每段分片 body 通过 `pipeTo` 原生泵送，不逐块经过 JS 循环；避免 Workers 免费版 10ms CPU 限制在传输大文件时静默终止 isolate，造成下载「很快完成但只有约 10MB」的截断。固定长度桥接还会校验总字节数，分片缺失或提前结束会显式报错，而不是返回短文件。
 - 建议使用 Chrome / Edge；不支持 Service Worker 的浏览器会自动回退到普通原生下载。

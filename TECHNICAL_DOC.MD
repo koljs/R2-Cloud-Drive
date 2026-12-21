@@ -870,6 +870,18 @@ Content-Type: application/json
 - 流式读取：每次只发起一个 `CHUNK_SIZE = 64 MiB` 的 Range 子请求，逐块 `controller.enqueue`，结束后关闭 reader / abort 上游；取消时中止上游请求。
 - 关键约束：**必须用 iframe 导航触发**。Chromium 对 `<a download>` 请求不经过 Service Worker，会直接打到 Worker 返回 404；且 iframe 需保留在 DOM 中（`swDownloadFrames` 以任务 id 索引），提前移除会中断下载。重试同一任务时先释放旧 iframe，再创建新的。
 
+### 18.5 下载任务实时进度与暂停 / 继续 / 取消（v1.3.2）
+
+页面把任务 id 与本次尝试的 run id 传给下载加速 SW：`/__r2dl?u=<target>&id=<taskId>&rid=<runId>`。
+
+- SW 侧 `controls` 表保存每个任务的控制对象 `{paused, cancelled, waiters, wake}`；`message` 监听 `{type:'r2dl-control', id, rid, action}`，支持 `pause` / `resume` / `cancel`。
+- 进度回报：每 250ms 最多一次 `postMessage({type:'r2dl-progress', id, rid, loaded, total})` 给同源窗口；结束时发 `r2dl-done`，失败发 `r2dl-error`。无长度 / 无 Range 的响应（如流式 ZIP）发 `r2dl-detached`，页面把任务降级为「浏览器下载」不再显示控制按钮。
+- 暂停：`pull()` 检测到 `ctrl.paused` 后中止当前上游 Range 请求并保持 `chunkRemaining` 精确记录未发送字节，然后挂起等待 `resume`；继续时只重新请求剩余字节（`chunkStart = nextOffset - chunkRemaining`），已发送数据不会重复或丢失。暂停不会让 Worker 长连接空挂。
+- 取消：`ctrl.cancelled = true` 唤醒挂起的 `pull()`，抛出错误让 `controller.error(err)` 终止响应流，浏览器下载变为 canceled，上游 `fetch` 被 abort。
+- 页面侧：`prepareAndHandDownload` 对走 SW 的任务先置为 `running`；`handleDownloadWorkerMessage` 用 run id 过滤旧尝试的消息，更新 `loaded/speed` 并调用 `updateTransferRowDOM`（只改当前行，不整面板重渲染），每秒最多持久化一次；`pauseDownloadTask` / `resumeDownloadTask` / `cancelDownloadTask` 发送控制消息并同步任务状态。
+- 任务按钮：`running`（viaSw）显示暂停 + 取消；`paused` 显示继续 + 取消；`preparing` 显示取消（在交接前打标记，`prepareAndHandDownload` 检测到 `canceled` 就直接返回）；`handed`（浏览器直下）提示在浏览器下载管理器中暂停/取消；`error` / `canceled` 显示重试 + 移除。
+- 侧边栏布局：`.sidebar` 改为固定高度弹性列，导航项包在 `.sidebar-scroll`（`flex:1; min-height:0; overflow-y:auto`）内，`.storage-info` 设为 `flex-shrink:0` 并固定在底部，新增菜单项只让导航区滚动，不再把容量卡片挤出视口。
+
 
 ### 18.4 大文件截断修复：Workers 原生流桥接
 

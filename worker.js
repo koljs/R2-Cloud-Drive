@@ -314,8 +314,24 @@ function renderHTML(content, title = 'R2 云盘') {
     display: flex;
     flex-direction: column;
     overflow: hidden;
+    min-height: 0;
   }
-  .sidebar-section { padding: 8px 0; }
+  /* Navigation items live in a scrollable middle region, so the storage card below
+     stays pinned to the bottom of the viewport no matter how many menu items exist. */
+  .sidebar-scroll {
+    flex: 1 1 auto;
+    min-height: 0;
+    overflow-y: auto;
+    overflow-x: hidden;
+    overscroll-behavior: contain;
+    scrollbar-width: thin;
+    scrollbar-color: rgba(128,128,128,.35) transparent;
+  }
+  .sidebar-scroll::-webkit-scrollbar { width: 6px; }
+  .sidebar-scroll::-webkit-scrollbar-thumb { background: rgba(128,128,128,.32); border-radius: 3px; }
+  .sidebar-scroll::-webkit-scrollbar-thumb:hover { background: rgba(128,128,128,.5); }
+  .sidebar-scroll::-webkit-scrollbar-track { background: transparent; }
+  .sidebar-section { padding: 8px 0; flex-shrink: 0; }
   .sidebar-label {
     font-family: var(--font-display);
     font-size: 11px; font-weight: 500;
@@ -986,8 +1002,9 @@ function renderHTML(content, title = 'R2 云盘') {
   .context-menu-divider { height: 1px; background: var(--outline); margin: 4px 0; }
 
   /* ── Storage Bar ── */
-  .storage-info { padding: 16px; margin-top: auto; border: none; background: transparent; text-align: left; width: 100%; cursor: pointer; }
+  .storage-info { padding: 14px 16px; flex-shrink: 0; margin-top: 0; border: none; border-top: 1px solid var(--outline); border-radius: 0; background: var(--surface); text-align: left; width: 100%; cursor: pointer; max-height: 60vh; overflow-y: auto; }
   .storage-info:hover { background: rgba(60,64,67,.08); }
+  body.theme-hollow .storage-info { background: transparent; border-top-color: var(--glass-border); }
   .storage-bar { height: 4px; background: var(--outline); border-radius: 2px; overflow: hidden; margin: 6px 0; }
   .storage-fill { height: 100%; background: var(--primary); border-radius: 2px; }
   .storage-text { font-size: 12px; color: var(--on-surface-variant); }
@@ -1333,7 +1350,7 @@ ${content}
 
 <footer class="foot-bar">
   <span class="version-info" id="versionInfo" title="检查更新">
-    <span>v1.3.1</span>
+    <span>v1.3.2</span>
     <span class="version-badge" id="versionBadge">有新版本</span>
     <span class="version-tooltip" id="versionTooltip">
       <div class="version-tooltip-title">版本更新检查</div>
@@ -1634,21 +1651,23 @@ function transferSubtitle(task) {
   if (task.status === 'handed') {
     const bits = [];
     if (task.size > 0) bits.push(formatSize(task.size));
-    bits.push(task.viaSw ? '浏览器下载 · 加速通道' : '浏览器下载');
+    bits.push(task.viaSw ? '浏览器下载 · 加速通道' : '浏览器下载 · 请在浏览器下载管理器中暂停/取消');
     return bits.join(' · ');
   }
-  if (task.status === 'preparing') return '正在校验并准备下载...';
+  if (task.status === 'preparing') return task.type === 'download' ? '正在校验并准备下载...' : '正在准备上传...';
   if (task.status === 'queued') return '等待上传' + (task.size > 0 ? ' · ' + formatSize(task.size) : '');
   if (task.status === 'running') {
-    if (task.type === 'upload') {
-      const pct = task.size > 0 ? Math.min(100, Math.floor(task.loaded / task.size * 100)) : 0;
-      const speedText = task.speed > 0 ? ' · ' + formatSize(task.speed) + '/s' : '';
+    const speedText = task.speed > 0 ? ' · ' + formatSize(task.speed) + '/s' : '';
+    if (task.size > 0) {
+      const pct = Math.min(100, Math.floor(task.loaded / task.size * 100));
       return pct + '% · ' + formatSize(task.loaded) + ' / ' + formatSize(task.size) + speedText;
     }
-    return '下载中...';
+    if (task.type === 'download') return (task.loaded > 0 ? formatSize(task.loaded) : '等待数据') + speedText;
+    return '上传中...';
   }
   if (task.status === 'paused') {
-    return '已暂停 · ' + formatSize(task.loaded) + ' / ' + formatSize(task.size);
+    const total = task.size > 0 ? ' / ' + formatSize(task.size) : '';
+    return '已暂停 · ' + formatSize(task.loaded) + total;
   }
   if (task.status === 'done') {
     return '已完成 · ' + formatSize(task.size || task.loaded) + (task.path ? ' · ' + task.path : '');
@@ -1672,13 +1691,13 @@ function updateTransferBadge() {
   });
   const summary = document.getElementById('transferSummary');
   if (summary) {
-    if (!count) summary.textContent = '下载由浏览器下载管理器接管，这里保留记录与重试入口';
+    if (!count) summary.textContent = '大文件下载由加速通道托管，可在这里查看进度、暂停或取消';
     else {
       const uploadActive = active.filter(function(t) { return t.type === 'upload'; }).length;
-      const downloadPreparing = active.filter(function(t) { return t.type === 'download'; }).length;
+      const downloadActive = active.filter(function(t) { return t.type === 'download'; }).length;
       const bits = [];
       if (uploadActive) bits.push('上传任务 ' + uploadActive + ' 个');
-      if (downloadPreparing) bits.push('下载准备中 ' + downloadPreparing + ' 个');
+      if (downloadActive) bits.push('下载任务 ' + downloadActive + ' 个');
       summary.textContent = bits.join(' · ');
     }
   }
@@ -1699,7 +1718,10 @@ function transferActionButtons(task) {
       out += btn('remove', 'delete_outline', '移除记录');
     } else out += btn('remove', 'delete_outline', '移除记录');
   } else {
-    if (task.status === 'handed' || task.status === 'error' || task.status === 'canceled') {
+    if (task.status === 'running' && task.viaSw) out += btn('pause', 'pause', '暂停下载') + btn('cancel', 'close', '取消下载');
+    else if (task.status === 'paused') out += btn('resume', 'play_arrow', '继续下载') + btn('cancel', 'close', '取消下载');
+    else if (task.status === 'preparing') out += btn('cancel', 'close', '取消');
+    else if (task.status === 'handed' || task.status === 'error' || task.status === 'canceled') {
       if (task.target) out += btn('retry', 'refresh', task.status === 'handed' ? '重新下载' : '重试');
       out += btn('remove', 'delete_outline', '移除记录');
     } else if (task.status === 'done') {
@@ -1712,7 +1734,9 @@ function transferActionButtons(task) {
 function transferItemHTML(task) {
   const pct = task.size > 0 ? Math.max(0, Math.min(100, task.loaded / task.size * 100)) : 0;
   const icon = task.type === 'upload' ? 'cloud_upload' : 'download';
-  const showBar = task.type === 'upload' && (task.status === 'running' || task.status === 'paused' || task.status === 'done' || task.status === 'error' || task.status === 'canceled');
+  const showBar = task.type === 'upload'
+    ? (task.status === 'running' || task.status === 'paused' || task.status === 'done' || task.status === 'error' || task.status === 'canceled')
+    : ((task.status === 'running' || task.status === 'paused' || task.status === 'done' || task.status === 'error' || task.status === 'canceled') && task.size > 0);
   const bar = showBar
     ? '<div class="transfer-progress"><div class="transfer-progress-fill" style="width:' + pct.toFixed(1) + '%"></div></div>'
     : '';
@@ -1887,8 +1911,9 @@ function removeTransferTask(id) {
   if (task.type === 'upload' && isActiveTransferStatus(task.status)) {
     cancelUploadTask(id);
   }
-  // Removing a download task only drops our record; the hidden iframe is left alone so an
-  // in-flight browser download is not aborted by DOM cleanup.
+  if (task.type === 'download' && isActiveTransferStatus(task.status)) {
+    cancelDownloadTask(task);
+  }
   if (task.type === 'download') swDownloadFrames.delete(id);
   transferTasks = transferTasks.filter(function(t) { return t.id !== id; });
   const rt = uploadRuntime.get(id);
@@ -1900,13 +1925,182 @@ function removeTransferTask(id) {
 function handleTransferAction(id, action) {
   const task = findTransferTask(id);
   if (!task) return;
-  if (action === 'pause') pauseUploadTask(id);
-  else if (action === 'resume') resumeUploadTask(id);
-  else if (action === 'cancel') cancelUploadTask(id);
-  else if (action === 'retry') {
-    if (task.type === 'upload') retryUploadTask(id);
-    else retryDownloadTask(task);
-  } else if (action === 'remove') removeTransferTask(id);
+  if (task.type === 'upload') {
+    if (action === 'pause') pauseUploadTask(id);
+    else if (action === 'resume') resumeUploadTask(id);
+    else if (action === 'cancel') cancelUploadTask(id);
+    else if (action === 'retry') retryUploadTask(id);
+    else if (action === 'remove') removeTransferTask(id);
+  } else {
+    if (action === 'pause') pauseDownloadTask(task);
+    else if (action === 'resume') resumeDownloadTask(task);
+    else if (action === 'cancel') cancelDownloadTask(task);
+    else if (action === 'retry') retryDownloadTask(task);
+    else if (action === 'remove') removeTransferTask(id);
+  }
+}
+
+// ── Download task controls (progress / pause / resume / cancel via Service Worker) ──
+function sendDownloadWorkerControl(task, action) {
+  if (!task || !task.id) return false;
+  if (!('serviceWorker' in navigator)) return false;
+  const ctrl = navigator.serviceWorker.controller;
+  if (!ctrl) return false;
+  try {
+    ctrl.postMessage({ type: 'r2dl-control', id: task.id, rid: task.runId || '', action: action });
+    return true;
+  } catch (_) {
+    return false;
+  }
+}
+
+function pauseDownloadTask(task) {
+  if (!task || task.status !== 'running') return;
+  if (!task.viaSw) {
+    showSnackbar('该任务由浏览器直接下载，请在浏览器下载管理器中暂停');
+    return;
+  }
+  if (!sendDownloadWorkerControl(task, 'pause')) {
+    task.status = 'error';
+    task.error = '下载通道已断开，请重试';
+    saveTransferHistory();
+    refreshTransferUI();
+    return;
+  }
+  task.status = 'paused';
+  task.speed = 0;
+  task.updatedAt = Date.now();
+  saveTransferHistory();
+  refreshTransferUI();
+}
+
+function resumeDownloadTask(task) {
+  if (!task || task.status !== 'paused') return;
+  if (!task.viaSw) {
+    showSnackbar('该任务由浏览器直接下载，请在浏览器下载管理器中继续');
+    return;
+  }
+  if (!sendDownloadWorkerControl(task, 'resume')) {
+    // The worker that owned the stream is gone (e.g. tab reloaded): start over.
+    retryDownloadTask(task);
+    return;
+  }
+  task.status = 'running';
+  task.updatedAt = Date.now();
+  saveTransferHistory();
+  refreshTransferUI();
+}
+
+function cancelDownloadTask(task) {
+  if (!task) return;
+  if (task.status === 'preparing') {
+    // prepareAndHandDownload checks for this before handing the URL to the browser.
+    task.status = 'canceled';
+    task.speed = 0;
+    task.updatedAt = Date.now();
+    saveTransferHistory();
+    refreshTransferUI();
+    return;
+  }
+  if (!isActiveTransferStatus(task.status)) return;
+  if (task.viaSw) sendDownloadWorkerControl(task, 'cancel');
+  task.status = 'canceled';
+  task.speed = 0;
+  task.updatedAt = Date.now();
+  saveTransferHistory();
+  refreshTransferUI();
+  releaseSwDownloadFrame(task.id);
+}
+
+function updateDownloadTaskProgress(data) {
+  const task = findTransferTask(data.id);
+  if (!task || task.type !== 'download') return false;
+  if (data.rid && task.runId && data.rid !== task.runId) return false;
+  if (task.status !== 'running' && task.status !== 'paused') return false;
+  const loaded = Math.max(0, Number(data.loaded) || 0);
+  const total = Math.max(0, Number(data.total) || 0);
+  const now = Date.now();
+  if (task.status === 'running') {
+    const prevLoaded = Number(task.loaded) || 0;
+    const prevAt = task._lastProgressAt || 0;
+    if (prevAt > 0 && loaded >= prevLoaded) {
+      const elapsed = (now - prevAt) / 1000;
+      if (elapsed >= 0.25) {
+        const instant = (loaded - prevLoaded) / Math.max(elapsed, 0.001);
+        task.speed = task.speed > 0 ? task.speed * 0.65 + instant * 0.35 : instant;
+        task._lastProgressAt = now;
+      }
+    } else {
+      task._lastProgressAt = now;
+    }
+  }
+  task.loaded = loaded;
+  if (total > 0) task.size = total;
+  task.updatedAt = now;
+  updateTransferRowDOM(task);
+  if (now - (task._lastPersistAt || 0) >= 1000) {
+    task._lastPersistAt = now;
+    saveTransferHistory();
+  }
+  return true;
+}
+
+function finishDownloadTask(data, ok) {
+  const task = findTransferTask(data.id);
+  if (!task || task.type !== 'download') return;
+  if (data.rid && task.runId && data.rid !== task.runId) return;
+  if (ok) {
+    if (task.status === 'canceled') return;
+    task.status = 'done';
+    task.loaded = Number(data.total || data.loaded || task.loaded || task.size) || task.size || 0;
+    if (Number(data.total) > 0) task.size = Number(data.total);
+    task.speed = 0;
+    task.error = '';
+    task.updatedAt = Date.now();
+    releaseSwDownloadFrame(task.id);
+    saveTransferHistory();
+    refreshTransferUI();
+    return;
+  }
+  // Failure after an explicit cancel is expected; keep the canceled row as-is.
+  if (task.status === 'canceled' || task.status === 'error') return;
+  task.status = 'error';
+  task.error = String(data.error || '下载中断');
+  task.speed = 0;
+  task.updatedAt = Date.now();
+  releaseSwDownloadFrame(task.id);
+  saveTransferHistory();
+  refreshTransferUI();
+}
+
+function handleDownloadWorkerMessage(event) {
+  const data = event && event.data;
+  if (!data || typeof data !== 'object' || typeof data.id !== 'string') return;
+  if (data.type === 'r2dl-progress') {
+    updateDownloadTaskProgress(data);
+  } else if (data.type === 'r2dl-done') {
+    finishDownloadTask(data, true);
+  } else if (data.type === 'r2dl-error') {
+    finishDownloadTask(data, false);
+  } else if (data.type === 'r2dl-detached') {
+    const task = findTransferTask(data.id);
+    if (!task || task.type !== 'download') return;
+    if (data.rid && task.runId && data.rid !== task.runId) return;
+    if (task.status !== 'running' && task.status !== 'paused') return;
+    task.status = 'handed';
+    task.viaSw = false;
+    task.speed = 0;
+    task.updatedAt = Date.now();
+    saveTransferHistory();
+    refreshTransferUI();
+  }
+}
+
+function initDownloadWorkerMessages() {
+  if (!('serviceWorker' in navigator)) return;
+  if (initDownloadWorkerMessages._bound) return;
+  initDownloadWorkerMessages._bound = true;
+  navigator.serviceWorker.addEventListener('message', handleDownloadWorkerMessage);
 }
 
 // ── Download: always hand off to the browser's native download manager ──
@@ -2032,6 +2226,7 @@ function startDownloadByTarget(target, filename, size, existingId, sourcePath) {
       size: Number(size) || 0, loaded: 0, status: 'preparing', error: '', viaSw: false
     });
   } else {
+    if (task.viaSw && isActiveTransferStatus(task.status)) sendDownloadWorkerControl(task, 'cancel');
     task.name = filename;
     task.path = sourcePath || task.path || '';
     task.target = target;
@@ -2041,9 +2236,14 @@ function startDownloadByTarget(target, filename, size, existingId, sourcePath) {
     task.status = 'preparing';
     task.error = '';
     task.viaSw = false;
+    task.runId = '';
+    task._lastProgressAt = 0;
+    task._lastPersistAt = 0;
     task.updatedAt = Date.now();
     transferTasks = [task].concat(transferTasks.filter(function(t) { return t.id !== task.id; }));
   }
+  // Make sure a freshly started download is visible even if the user last filtered the list to uploads.
+  if (transferFilter !== 'all' && transferFilter !== 'download') transferFilter = 'all';
   refreshTransferUI();
   return prepareAndHandDownload(task);
 }
@@ -2052,29 +2252,39 @@ async function prepareAndHandDownload(task) {
   try {
     const head = await fetch(task.target, { method: 'HEAD', credentials: 'same-origin', cache: 'no-store' });
     if (!head.ok) throw new Error(describeDownloadError(head.status));
+    if (task.status === 'canceled') return;
     const headerSize = Number(head.headers.get('Content-Length') || 0);
     const effectiveSize = headerSize > 0 ? headerSize : Number(task.size || 0);
     let finalUrl = task.target;
     let viaSw = false;
     if (effectiveSize >= SW_DOWNLOAD_THRESHOLD) {
       const swReady = await ensureDownloadServiceWorker();
+      if (task.status === 'canceled') return;
       if (swReady && navigator.serviceWorker && navigator.serviceWorker.controller) {
-        finalUrl = SW_DOWNLOAD_PATH + '?u=' + encodeURIComponent(task.target);
+        // The id/rid let the Service Worker report progress and accept pause / resume / cancel commands.
+        task.runId = Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 8);
+        finalUrl = SW_DOWNLOAD_PATH + '?u=' + encodeURIComponent(task.target)
+          + '&id=' + encodeURIComponent(task.id)
+          + '&rid=' + encodeURIComponent(task.runId);
         viaSw = true;
       }
     }
-    triggerNativeBrowserDownload(finalUrl, task.name, viaSw, task.id);
+    if (task.status === 'canceled') return;
     task.size = effectiveSize || task.size;
     task.loaded = 0;
     task.speed = 0;
-    task.status = 'handed';
+    task._lastProgressAt = 0;
+    task._lastPersistAt = 0;
+    task.status = viaSw ? 'running' : 'handed';
     task.viaSw = viaSw;
     task.error = '';
     task.updatedAt = Date.now();
     saveTransferHistory();
     refreshTransferUI();
-    showSnackbar('已开始下载，请在浏览器下载管理器中查看进度', '传输中心', openTransferPanel);
+    triggerNativeBrowserDownload(finalUrl, task.name, viaSw, task.id);
+    showSnackbar(viaSw ? '已开始下载，可在传输中心查看进度、暂停或取消' : '已开始下载，请在浏览器下载管理器中查看进度', '传输中心', openTransferPanel);
   } catch (err) {
+    if (task.status === 'canceled') return;
     task.status = 'error';
     task.error = (err && err.message) || '下载失败';
     task.speed = 0;
@@ -4520,8 +4730,8 @@ async function clearDriveBackground() {
 function logout() { fetch('/api/logout', { method: 'POST', headers: CSRF_HEADER }).then(() => location.href = '/login'); }
 
 // ── Version Check ──
-const CURRENT_VERSION = '1.3.1';
-const CURRENT_VERSION_CODE = 131;
+const CURRENT_VERSION = '1.3.2';
+const CURRENT_VERSION_CODE = 132;
 const VERSION_CHECK_INTERVAL = 30 * 60 * 1000; // 30 minutes between auto checks
 
 async function checkVersionUpdate(force = false) {
@@ -4645,6 +4855,7 @@ document.addEventListener('DOMContentLoaded', () => {
     ensureTransferUI();
     ensureToolbarSearch();
     initGlobalDropUpload();
+    initDownloadWorkerMessages();
     registerDownloadServiceWorker();
   }
   // Click version info to force re-check
@@ -5267,6 +5478,7 @@ function renderDrivePage(folders, files, currentPath, siteTitle, cloudIconUrl = 
 
 <div class="layout">
   <nav class="sidebar">
+    <div class="sidebar-scroll">
         <div class="sidebar-section">
       <a class="sidebar-item active" href="/">
         <span class="material-icons-round">cloud</span> 我的云盘
@@ -5296,6 +5508,7 @@ function renderDrivePage(folders, files, currentPath, siteTitle, cloudIconUrl = 
       <button class="sidebar-item" onclick="openOrphanCleanup()">
         <span class="material-icons-round">cleaning_services</span> 清理空间
       </button>
+    </div>
     </div>
     <button class="storage-info" id="storageInfo" onclick="toggleStorageDetails()" title="查看容量明细">
       <div class="storage-text">
@@ -8378,6 +8591,8 @@ function r2DriveDownloadWorker() {
   var SW_PREFIX = '/__r2dl';
   var CHUNK_SIZE = 64 * 1024 * 1024;
   var ALLOWED_TARGETS = ['/api/download', '/api/share-download'];
+  // Active relay controls keyed by download task id (page generated), used by pause / resume / cancel.
+  var controls = Object.create(null);
 
   self.addEventListener('install', function () {
     self.skipWaiting();
@@ -8391,8 +8606,38 @@ function r2DriveDownloadWorker() {
     var data = event.data || {};
     if (data.type === 'PING' && event.ports && event.ports[0]) {
       event.ports[0].postMessage({ type: 'PONG' });
+      return;
+    }
+    if (data.type === 'r2dl-control' && data.id) {
+      var ctrl = controls[data.id];
+      if (!ctrl) return;
+      if (data.rid && ctrl.rid && data.rid !== ctrl.rid) return;
+      if (data.action === 'pause') {
+        ctrl.paused = true;
+      } else if (data.action === 'resume') {
+        ctrl.paused = false;
+        ctrl.wake();
+      } else if (data.action === 'cancel') {
+        ctrl.cancelled = true;
+        ctrl.paused = false;
+        ctrl.wake();
+      }
     }
   });
+
+  function notifyClient(dlId, rid, payload) {
+    if (!dlId) return;
+    var msg = payload || {};
+    msg.id = dlId;
+    msg.rid = rid || '';
+    try {
+      self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then(function (list) {
+        for (var i = 0; i < list.length; i++) {
+          try { list[i].postMessage(msg); } catch (_) {}
+        }
+      }).catch(function () {});
+    } catch (_) {}
+  }
 
   function parseTarget(raw) {
     try {
@@ -8431,6 +8676,8 @@ function r2DriveDownloadWorker() {
 
   async function handleDownload(request) {
     var reqUrl = new URL(request.url);
+    var dlId = reqUrl.searchParams.get('id') || '';
+    var rid = reqUrl.searchParams.get('rid') || '';
     var target = parseTarget(reqUrl.searchParams.get('u'));
     if (!target) return new Response('Bad download request', { status: 400, headers: { 'Content-Type': 'text/plain;charset=UTF-8' } });
 
@@ -8438,9 +8685,11 @@ function r2DriveDownloadWorker() {
     try {
       head = await fetch(target.href, { method: 'HEAD', credentials: 'same-origin', cache: 'no-store' });
     } catch (_) {
+      notifyClient(dlId, rid, { type: 'r2dl-error', error: '无法连接下载源' });
       return new Response('Download source unreachable', { status: 502, headers: { 'Content-Type': 'text/plain;charset=UTF-8' } });
     }
     if (!head.ok) {
+      notifyClient(dlId, rid, { type: 'r2dl-error', error: '下载源不可用（HTTP ' + head.status + '）' });
       return new Response('Download unavailable (' + head.status + ')', {
         status: head.status,
         headers: { 'Content-Type': 'text/plain;charset=UTF-8', 'Cache-Control': 'no-store' }
@@ -8451,6 +8700,7 @@ function r2DriveDownloadWorker() {
     var supportsRange = String(head.headers.get('Accept-Ranges') || '').toLowerCase() === 'bytes';
     // Unknown length (e.g. streamed ZIP archives): relay the single response as-is.
     if (!(total > 0) || !supportsRange) {
+      notifyClient(dlId, rid, { type: 'r2dl-detached' });
       return await fetch(target.href, { method: 'GET', credentials: 'same-origin', cache: 'no-store' });
     }
 
@@ -8461,6 +8711,7 @@ function r2DriveDownloadWorker() {
 
     var range = parseRange(rangeHeader, total);
     if (range.invalid) {
+      notifyClient(dlId, rid, { type: 'r2dl-error', error: '下载范围无效' });
       return new Response('Range Not Satisfiable', {
         status: 416,
         headers: { 'Content-Range': 'bytes */' + total, 'Content-Type': 'text/plain;charset=UTF-8' }
@@ -8484,10 +8735,39 @@ function r2DriveDownloadWorker() {
     var start = range.start;
     var end = range.end;
     var nextOffset = start;
+    var sent = 0;
     var cancelled = false;
     var activeReader = null;
     var activeAbort = null;
     var chunkRemaining = 0;
+    var lastReportAt = 0;
+
+    var ctrl = {
+      rid: rid,
+      paused: false,
+      cancelled: false,
+      waiters: [],
+      wake: function () {
+        var list = ctrl.waiters;
+        ctrl.waiters = [];
+        for (var i = 0; i < list.length; i++) { try { list[i](); } catch (_) {} }
+      }
+    };
+    if (dlId) controls[dlId] = ctrl;
+
+    function cleanupControl() {
+      if (dlId && controls[dlId] === ctrl) {
+        try { delete controls[dlId]; } catch (_) { controls[dlId] = undefined; }
+      }
+    }
+
+    function report(force) {
+      if (!dlId) return;
+      var now = Date.now();
+      if (!force && now - lastReportAt < 250) return;
+      lastReportAt = now;
+      notifyClient(dlId, rid, { type: 'r2dl-progress', loaded: start + sent, total: total });
+    }
 
     function closeActive() {
       var reader = activeReader;
@@ -8502,11 +8782,37 @@ function r2DriveDownloadWorker() {
       async pull(controller) {
         try {
           while (!cancelled) {
+            if (ctrl.cancelled) {
+              closeActive();
+              throw new Error('download canceled');
+            }
+            if (ctrl.paused) {
+              // Drop the in-flight upstream range request so the pause does not hold a Worker
+              // stream open, keep the exact byte offset in chunkRemaining, and wait for resume.
+              closeActive();
+              report(true);
+              await new Promise(function (resolve) { ctrl.waiters.push(resolve); });
+              continue;
+            }
             if (!activeReader) {
-              if (nextOffset > end) { controller.close(); return; }
-              var chunkStart = nextOffset;
-              var chunkEnd = Math.min(end, chunkStart + CHUNK_SIZE - 1);
-              nextOffset = chunkEnd + 1;
+              if (chunkRemaining <= 0 && nextOffset > end) {
+                cleanupControl();
+                notifyClient(dlId, rid, { type: 'r2dl-done', loaded: start + sent, total: total });
+                controller.close();
+                return;
+              }
+              var chunkStart;
+              var chunkEnd;
+              if (chunkRemaining > 0) {
+                // Resuming a paused chunk: ask only for the bytes not delivered yet.
+                chunkEnd = nextOffset - 1;
+                chunkStart = chunkEnd - chunkRemaining + 1;
+              } else {
+                chunkStart = nextOffset;
+                chunkEnd = Math.min(end, chunkStart + CHUNK_SIZE - 1);
+                nextOffset = chunkEnd + 1;
+                chunkRemaining = chunkEnd - chunkStart + 1;
+              }
               activeAbort = new AbortController();
               var res = await fetch(target.href, {
                 method: 'GET',
@@ -8521,7 +8827,6 @@ function r2DriveDownloadWorker() {
                 throw new Error('download range request failed: HTTP ' + res.status);
               }
               activeReader = res.body.getReader();
-              chunkRemaining = chunkEnd - chunkStart + 1;
             }
 
             var result = await activeReader.read();
@@ -8543,22 +8848,32 @@ function r2DriveDownloadWorker() {
               activeReader = null;
               activeAbort = null;
               controller.enqueue(out);
+              sent += out.byteLength;
+              report(false);
               if (finishedAbort) { try { finishedAbort.abort(); } catch (_) {} }
               if (finished) { try { finished.cancel().catch(function () {}); } catch (_) {} }
               return;
             }
             chunkRemaining -= out.byteLength;
             controller.enqueue(out);
+            sent += out.byteLength;
+            report(false);
             return;
           }
         } catch (err) {
           closeActive();
-          if (!cancelled) controller.error(err);
+          cleanupControl();
+          if (!cancelled) {
+            notifyClient(dlId, rid, { type: 'r2dl-error', error: String((err && err.message) || err || 'download failed') });
+            try { controller.error(err); } catch (_) {}
+          }
         }
       },
       cancel() {
         cancelled = true;
+        cleanupControl();
         closeActive();
+        notifyClient(dlId, rid, { type: 'r2dl-error', error: '浏览器已取消下载' });
       }
     });
 

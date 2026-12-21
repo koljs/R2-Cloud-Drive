@@ -1,7 +1,7 @@
 {
-  "version": "1.3.1",
-  "versionCode": 131,
+  "version": "1.3.2",
+  "versionCode": 132,
   "releaseDate": "2026-12-21",
-  "releaseNotes": "修复大文件下载被静默截断的问题：分布式文件下载拼接改用 Workers 原生流桥接（FixedLengthStream / IdentityTransformStream），避免免费版 10ms CPU 限制导致 GB 级文件下载几秒后只落地约 10MB；固定长度校验能显式报错而不是返回短文件。",
+  "releaseNotes": "修复左侧菜单增加传输任务后容量信息被挤出屏幕：导航区独立滚动、容量卡片固定底部；大文件下载在传输中心实时显示进度、速度，并支持暂停/继续/取消/重试（由下载加速 Service Worker 托管流并响应控制指令）。",
   "downloadUrl": "https://github.com/koljs/R2-Cloud-Drive"
 }
