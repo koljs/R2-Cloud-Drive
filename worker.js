@@ -1350,7 +1350,7 @@ ${content}
 
 <footer class="foot-bar">
   <span class="version-info" id="versionInfo" title="检查更新">
-    <span>v1.3.2</span>
+    <span>v1.3.3</span>
     <span class="version-badge" id="versionBadge">有新版本</span>
     <span class="version-tooltip" id="versionTooltip">
       <div class="version-tooltip-title">版本更新检查</div>
@@ -1477,10 +1477,32 @@ function hideSnackbar() { document.getElementById('snackbar').classList.remove('
 
 const SW_DOWNLOAD_PATH = '/__r2dl';
 const SW_DOWNLOAD_THRESHOLD = 64 * 1024 * 1024;
+// Chunked save via File System Access API. Each request is small enough that the Worker stays far
+// below the Workers free plan limits (10 ms CPU, 50 subrequests per invocation), and the page
+// itself pumps the bytes so the download is not bound by Chrome's 5-minute Service Worker
+// lifetime. Also gives exact progress, pause/resume and cancel without relying on a SW stream.
+const FSA_CHUNK_BYTES = 16 * 1024 * 1024;
+const FSA_MAX_RETRIES = 5;
+const FSA_RETRY_BASE_MS = 300;
+const fsaDownloadRuns = new Map(); // taskId -> run state (page-owned chunked save)
 const TRANSFER_STORE_KEY = 'r2drive_transfer_tasks_v1';
 const MAX_TRANSFER_HISTORY = 60;
 const MAX_CONCURRENT_UPLOADS = 2;
 let downloadServiceWorkerPromise = null;
+
+function supportsChunkedSave() {
+  return typeof window.showSaveFilePicker === 'function' && window.isSecureContext === true;
+}
+
+function disposeFsaRun(taskId) {
+  const run = fsaDownloadRuns.get(taskId);
+  if (!run) return;
+  run.canceled = true;
+  run.paused = false;
+  run.failed = false;
+  try { if (run.controller) run.controller.abort(); } catch (_) {}
+  wakeFsaRun(run);
+}
 
 function downloadUrl(path) {
   if (window.__shareId) {
@@ -1573,6 +1595,7 @@ function createTransferTask(fields) {
     status: 'queued',
     error: '',
     viaSw: false,
+    mode: '',
     createdAt: now,
     updatedAt: now
   }, fields || {});
@@ -1595,6 +1618,7 @@ function saveTransferHistory() {
         status: active ? 'error' : t.status,
         error: active ? '页面已关闭，任务已中断' : (t.error || ''),
         viaSw: !!t.viaSw,
+        mode: t.mode || '',
         createdAt: t.createdAt,
         updatedAt: t.updatedAt
       };
@@ -1624,6 +1648,7 @@ function loadTransferHistory() {
         status: isActiveTransferStatus(t.status) ? 'error' : t.status,
         error: isActiveTransferStatus(t.status) ? '页面已关闭，任务已中断' : String(t.error || ''),
         viaSw: !!t.viaSw,
+        mode: t.mode === 'fsa' ? 'fsa' : (t.viaSw ? 'sw' : (t.mode || '')),
         createdAt: Number(t.createdAt || Date.now()),
         updatedAt: Number(t.updatedAt || Date.now())
       };
@@ -1670,7 +1695,8 @@ function transferSubtitle(task) {
     return '已暂停 · ' + formatSize(task.loaded) + total;
   }
   if (task.status === 'done') {
-    return '已完成 · ' + formatSize(task.size || task.loaded) + (task.path ? ' · ' + task.path : '');
+    const savedNote = task.type === 'download' && task.mode === 'fsa' ? ' · 已保存到本地' : '';
+    return '已完成 · ' + formatSize(task.size || task.loaded) + savedNote + (task.path ? ' · ' + task.path : '');
   }
   if (task.status === 'error') return task.error ? '失败：' + task.error : '任务失败';
   if (task.status === 'canceled') return '已取消' + (task.loaded > 0 ? ' · 已传输 ' + formatSize(task.loaded) : '');
@@ -1718,7 +1744,7 @@ function transferActionButtons(task) {
       out += btn('remove', 'delete_outline', '移除记录');
     } else out += btn('remove', 'delete_outline', '移除记录');
   } else {
-    if (task.status === 'running' && task.viaSw) out += btn('pause', 'pause', '暂停下载') + btn('cancel', 'close', '取消下载');
+    if (task.status === 'running' && (task.viaSw || task.mode === 'fsa')) out += btn('pause', 'pause', '暂停下载') + btn('cancel', 'close', '取消下载');
     else if (task.status === 'paused') out += btn('resume', 'play_arrow', '继续下载') + btn('cancel', 'close', '取消下载');
     else if (task.status === 'preparing') out += btn('cancel', 'close', '取消');
     else if (task.status === 'handed' || task.status === 'error' || task.status === 'canceled') {
@@ -1897,6 +1923,7 @@ function clearFinishedTransfers() {
   transferTasks = transferTasks.filter(function(t) {
     if (isActiveTransferStatus(t.status)) return true;
     if (uploadRuntime.has(t.id)) delete uploadRuntime.get(t.id);
+    disposeFsaRun(t.id);
     return false;
   });
   if (transferTasks.length !== before) {
@@ -1914,7 +1941,10 @@ function removeTransferTask(id) {
   if (task.type === 'download' && isActiveTransferStatus(task.status)) {
     cancelDownloadTask(task);
   }
-  if (task.type === 'download') swDownloadFrames.delete(id);
+  if (task.type === 'download') {
+    swDownloadFrames.delete(id);
+    disposeFsaRun(id);
+  }
   transferTasks = transferTasks.filter(function(t) { return t.id !== id; });
   const rt = uploadRuntime.get(id);
   if (rt && !rt.running) uploadRuntime.delete(id);
@@ -1954,8 +1984,285 @@ function sendDownloadWorkerControl(task, action) {
   }
 }
 
+// ── Page-owned chunked save (File System Access API) ──
+// Large files are fetched as 16 MiB ranges and written straight to the chosen local file. The
+// page drives the loop, so it is not subject to Service Worker lifetime limits and each Worker
+// invocation only reads a handful of manifest parts.
+function wakeFsaRun(run) {
+  const wake = run && run.wake;
+  if (!wake) return;
+  run.wake = null;
+  try { wake(); } catch (_) {}
+}
+
+function waitFsaRun(run) {
+  if (run.canceled || (!run.paused && !run.failed)) return Promise.resolve();
+  return new Promise(function(resolve) { run.wake = resolve; });
+}
+
+function isFatalDownloadStatus(status) {
+  return status === 400 || status === 401 || status === 403 || status === 404 ||
+    status === 410 || status === 413 || status === 416;
+}
+
+function noteFsaProgress(task, loaded) {
+  const now = Date.now();
+  const prevLoaded = Number(task.loaded) || 0;
+  const prevAt = task._lastProgressAt || now;
+  task.loaded = loaded;
+  if (loaded < task.size && now - prevAt < 200) return;
+  const elapsed = Math.max(0.05, (now - prevAt) / 1000);
+  if (loaded >= prevLoaded) {
+    const instant = (loaded - prevLoaded) / elapsed;
+    task.speed = task.speed > 0 ? task.speed * 0.65 + instant * 0.35 : instant;
+  }
+  task._lastProgressAt = now;
+  task.updatedAt = now;
+  updateTransferRowDOM(task);
+  if (now - (task._lastPersistAt || 0) >= 1000) {
+    task._lastPersistAt = now;
+    saveTransferHistory();
+  }
+}
+
+async function fsaSleep(run, ms) {
+  const until = Date.now() + ms;
+  while (Date.now() < until) {
+    if (run.canceled || run.paused) return;
+    await new Promise(function(resolve) {
+      setTimeout(resolve, Math.min(120, Math.max(10, until - Date.now())));
+    });
+  }
+}
+
+// Fetches the current chunk (from task.loaded up to the chunk boundary) and writes each received
+// piece to the local file. A dropped response retries only the bytes not written yet, so no data is
+// duplicated or skipped. Pause / cancel abort the in-flight request immediately.
+async function fsaTransferChunk(task, run) {
+  const end = Math.min(task.size - 1, task.loaded + FSA_CHUNK_BYTES - 1);
+  const expectedEnd = end + 1;
+  let attempts = 0;
+  while (!run.canceled && !run.paused && !run.failed && task.loaded < expectedEnd) {
+    const before = task.loaded;
+    const controller = new AbortController();
+    run.controller = controller;
+    let reader = null;
+    let responseBody = null;
+    try {
+      const res = await fetch(task.target, {
+        method: 'GET',
+        credentials: 'same-origin',
+        cache: 'no-store',
+        headers: { 'Range': 'bytes=' + before + '-' + end },
+        signal: controller.signal
+      });
+      responseBody = res.body;
+      if (run.canceled || run.paused || run.failed) {
+        try { if (res.body) await res.body.cancel(); } catch (_) {}
+        return;
+      }
+      if (res.status !== 206 || !res.body) {
+        try { if (res.body) await res.body.cancel(); } catch (_) {}
+        const err = new Error(res.status === 200 ? '服务器未按分段返回数据' : describeDownloadError(res.status));
+        err.fatal = isFatalDownloadStatus(res.status);
+        throw err;
+      }
+      const cr = /^bytes\\s+(\\d+)-(\\d+)\\/(\\d+|\\*)$/i.exec(res.headers.get('Content-Range') || '');
+      if (!cr || Number(cr[1]) !== before || Number(cr[2]) !== end) {
+        try { await res.body.cancel(); } catch (_) {}
+        throw new Error('服务器返回的分段范围不匹配');
+      }
+      reader = res.body.getReader();
+      run.reader = reader;
+      while (true) {
+        const result = await reader.read();
+        if (run.canceled || run.paused || run.failed) {
+          try { controller.abort(); } catch (_) {}
+          return;
+        }
+        if (result.done) break;
+        const value = result.value;
+        if (!value || !value.byteLength) continue;
+        if (task.loaded + value.byteLength > expectedEnd) throw new Error('服务器返回的数据超出请求范围');
+        await run.writable.write(value);
+        noteFsaProgress(task, task.loaded + value.byteLength);
+      }
+      if (task.loaded < expectedEnd) {
+        throw new Error('下载分段提前结束（还差 ' + (expectedEnd - task.loaded) + ' 字节）');
+      }
+      attempts = 0;
+    } catch (err) {
+      if (run.canceled || run.paused) return;
+      if (task.loaded > before) attempts = 0;
+      attempts++;
+      if (err && err.fatal) throw err;
+      if (attempts > FSA_MAX_RETRIES) {
+        const reason = (err && err.message) ? err.message : '网络错误';
+        throw new Error(reason + '（已重试 ' + FSA_MAX_RETRIES + ' 次）');
+      }
+      await fsaSleep(run, Math.min(3000, FSA_RETRY_BASE_MS * Math.pow(2, attempts - 1)));
+    } finally {
+      run.controller = null;
+      run.reader = null;
+      if (reader) {
+        try { reader.cancel().catch(function() {}); } catch (_) {}
+      } else if (responseBody) {
+        try { responseBody.cancel().catch(function() {}); } catch (_) {}
+      }
+    }
+  }
+}
+
+async function fsaRunLoop(task, run) {
+  function owns() {
+    return task._activeRun === run && fsaDownloadRuns.get(task.id) === run;
+  }
+  try {
+    run.writable = await run.handle.createWritable();
+  } catch (err) {
+    if (!owns()) return;
+    fsaDownloadRuns.delete(task.id);
+    task._activeRun = null;
+    task.status = 'error';
+    task.error = '无法写入本地文件：' + ((err && err.name) || '写入失败');
+    task.speed = 0;
+    task.updatedAt = Date.now();
+    saveTransferHistory();
+    refreshTransferUI();
+    return;
+  }
+  while (true) {
+    if (!owns()) return;
+    if (run.canceled) {
+      try { if (run.writable) await run.writable.abort(); } catch (_) {}
+      run.writable = null;
+      if (!owns()) return;
+      fsaDownloadRuns.delete(task.id);
+      task._activeRun = null;
+      task.status = 'canceled';
+      task.speed = 0;
+      task.updatedAt = Date.now();
+      saveTransferHistory();
+      refreshTransferUI();
+      return;
+    }
+    if (run.paused || run.failed) {
+      await waitFsaRun(run);
+      continue;
+    }
+    if (task.loaded >= task.size) {
+      try {
+        await run.writable.close();
+      } catch (err) {
+        if (!owns()) return;
+        run.failed = true;
+        task.status = 'error';
+        task.error = '保存文件失败：' + ((err && err.message) || '写入未完成');
+        task.speed = 0;
+        task.updatedAt = Date.now();
+        saveTransferHistory();
+        refreshTransferUI();
+        showSnackbar('保存文件失败：' + task.error, '重试', function() { retryDownloadTask(task); });
+        continue;
+      }
+      if (!owns()) return;
+      if (run.canceled) {
+        run.writable = null;
+        fsaDownloadRuns.delete(task.id);
+        task._activeRun = null;
+        task.status = 'canceled';
+        task.speed = 0;
+        task.updatedAt = Date.now();
+        saveTransferHistory();
+        refreshTransferUI();
+        return;
+      }
+      run.writable = null;
+      fsaDownloadRuns.delete(task.id);
+      task._activeRun = null;
+      task.status = 'done';
+      task.loaded = task.size;
+      task.speed = 0;
+      task.error = '';
+      task.updatedAt = Date.now();
+      task._lastPersistAt = 0;
+      saveTransferHistory();
+      refreshTransferUI();
+      showSnackbar('下载完成，文件已保存到所选位置', '传输中心', openTransferPanel);
+      return;
+    }
+    try {
+      await fsaTransferChunk(task, run);
+    } catch (err) {
+      if (!owns()) return;
+      if (run.canceled || run.paused) continue;
+      run.failed = true;
+      task.status = 'error';
+      task.error = (err && err.message) || '下载失败';
+      task.speed = 0;
+      task.updatedAt = Date.now();
+      saveTransferHistory();
+      refreshTransferUI();
+      showSnackbar('下载失败：' + task.error, '重试', function() { retryDownloadTask(task); });
+    }
+  }
+}
+
+function startFsaDownload(task, handle, size) {
+  if (task.status === 'canceled') return;
+  disposeFsaRun(task.id);
+  const run = {
+    taskId: task.id,
+    paused: false,
+    failed: false,
+    canceled: false,
+    wake: null,
+    controller: null,
+    reader: null,
+    writable: null,
+    handle: handle
+  };
+  fsaDownloadRuns.set(task.id, run);
+  task._activeRun = run;
+  task.mode = 'fsa';
+  task.viaSw = false;
+  task.runId = '';
+  task.size = Number(size) || task.size || 0;
+  task.loaded = 0;
+  task.speed = 0;
+  task.error = '';
+  task.status = 'running';
+  task._lastProgressAt = Date.now();
+  task._lastPersistAt = 0;
+  task.updatedAt = Date.now();
+  saveTransferHistory();
+  refreshTransferUI();
+  showSnackbar('已开始保存，可在传输中心查看进度、暂停或取消', '传输中心', openTransferPanel);
+  fsaRunLoop(task, run);
+}
+
 function pauseDownloadTask(task) {
   if (!task || task.status !== 'running') return;
+  if (task.mode === 'fsa') {
+    const run = fsaDownloadRuns.get(task.id);
+    if (!run || run.canceled) {
+      task.status = 'error';
+      task.error = '下载通道已断开，请重试';
+      task.speed = 0;
+      task.updatedAt = Date.now();
+      saveTransferHistory();
+      refreshTransferUI();
+      return;
+    }
+    run.paused = true;
+    try { if (run.controller) run.controller.abort(); } catch (_) {}
+    task.status = 'paused';
+    task.speed = 0;
+    task.updatedAt = Date.now();
+    saveTransferHistory();
+    refreshTransferUI();
+    return;
+  }
   if (!task.viaSw) {
     showSnackbar('该任务由浏览器直接下载，请在浏览器下载管理器中暂停');
     return;
@@ -1976,6 +2283,21 @@ function pauseDownloadTask(task) {
 
 function resumeDownloadTask(task) {
   if (!task || task.status !== 'paused') return;
+  if (task.mode === 'fsa') {
+    const run = fsaDownloadRuns.get(task.id);
+    if (!run || run.canceled) {
+      retryDownloadTask(task);
+      return;
+    }
+    run.paused = false;
+    task.status = 'running';
+    task._lastProgressAt = Date.now();
+    task.updatedAt = Date.now();
+    saveTransferHistory();
+    refreshTransferUI();
+    wakeFsaRun(run);
+    return;
+  }
   if (!task.viaSw) {
     showSnackbar('该任务由浏览器直接下载，请在浏览器下载管理器中继续');
     return;
@@ -2003,6 +2325,15 @@ function cancelDownloadTask(task) {
     return;
   }
   if (!isActiveTransferStatus(task.status)) return;
+  if (task.mode === 'fsa') {
+    disposeFsaRun(task.id);
+    task.status = 'canceled';
+    task.speed = 0;
+    task.updatedAt = Date.now();
+    saveTransferHistory();
+    refreshTransferUI();
+    return;
+  }
   if (task.viaSw) sendDownloadWorkerControl(task, 'cancel');
   task.status = 'canceled';
   task.speed = 0;
@@ -2076,6 +2407,8 @@ function finishDownloadTask(data, ok) {
 function handleDownloadWorkerMessage(event) {
   const data = event && event.data;
   if (!data || typeof data !== 'object' || typeof data.id !== 'string') return;
+  const msgTask = findTransferTask(data.id);
+  if (msgTask && msgTask.mode === 'fsa') return;
   if (data.type === 'r2dl-progress') {
     updateDownloadTaskProgress(data);
   } else if (data.type === 'r2dl-done') {
@@ -2204,7 +2537,28 @@ function startDownload(path, size = 0) {
 }
 
 function retryDownloadTask(task) {
-  if (!task || !task.target) return;
+  if (!task) return;
+  if (task.mode === 'fsa') {
+    const run = fsaDownloadRuns.get(task.id);
+    if (run && run === task._activeRun && run.writable && !run.canceled) {
+      // Keep the bytes already written: resume this run from task.loaded.
+      run.failed = false;
+      run.paused = false;
+      task.status = 'running';
+      task.error = '';
+      task.speed = 0;
+      task._lastProgressAt = Date.now();
+      task.updatedAt = Date.now();
+      saveTransferHistory();
+      refreshTransferUI();
+      wakeFsaRun(run);
+      return;
+    }
+    disposeFsaRun(task.id);
+    if (!task.target) return;
+    return startDownloadByTarget(task.target, task.name || 'download', Number(task.size) || 0, task.id, task.path || '');
+  }
+  if (!task.target) return;
   return startDownloadByTarget(task.target, task.name || 'download', Number(task.size) || 0, task.id, task.path || '');
 }
 
@@ -2223,10 +2577,11 @@ function startDownloadByTarget(target, filename, size, existingId, sourcePath) {
   if (!task) {
     task = createTransferTask({
       type: 'download', name: filename, path: sourcePath || '', target: target,
-      size: Number(size) || 0, loaded: 0, status: 'preparing', error: '', viaSw: false
+      size: Number(size) || 0, loaded: 0, status: 'preparing', error: '', viaSw: false, mode: ''
     });
   } else {
     if (task.viaSw && isActiveTransferStatus(task.status)) sendDownloadWorkerControl(task, 'cancel');
+    disposeFsaRun(task.id);
     task.name = filename;
     task.path = sourcePath || task.path || '';
     task.target = target;
@@ -2236,7 +2591,9 @@ function startDownloadByTarget(target, filename, size, existingId, sourcePath) {
     task.status = 'preparing';
     task.error = '';
     task.viaSw = false;
+    task.mode = '';
     task.runId = '';
+    task._activeRun = null;
     task._lastProgressAt = 0;
     task._lastPersistAt = 0;
     task.updatedAt = Date.now();
@@ -2248,13 +2605,68 @@ function startDownloadByTarget(target, filename, size, existingId, sourcePath) {
   return prepareAndHandDownload(task);
 }
 
+async function pickFsaSaveHandle(task) {
+  if (!supportsChunkedSave()) return { handle: null, canceled: false };
+  if (navigator.userActivation && !navigator.userActivation.isActive) return { handle: null, canceled: false };
+  try {
+    const handle = await window.showSaveFilePicker({ suggestedName: task.name || 'download' });
+    return { handle: handle || null, canceled: false };
+  } catch (err) {
+    if (err && err.name === 'AbortError') return { handle: null, canceled: true };
+    console.warn('[download-fsa] save picker unavailable', err && err.name ? err.name : err);
+    return { handle: null, canceled: false };
+  }
+}
+
 async function prepareAndHandDownload(task) {
   try {
+    let picked = { handle: null, canceled: false };
+    // Large file (size known from the listing): ask for the save location while the click's user
+    // activation is still fresh, before any network round-trip.
+    if (Number(task.size) >= SW_DOWNLOAD_THRESHOLD && task.status !== 'canceled') {
+      picked = await pickFsaSaveHandle(task);
+      if (picked.canceled) {
+        if (task.status === 'canceled') return;
+        task.status = 'canceled';
+        task.speed = 0;
+        task.error = '';
+        task.updatedAt = Date.now();
+        saveTransferHistory();
+        refreshTransferUI();
+        showSnackbar('已取消选择保存位置');
+        return;
+      }
+      if (task.status === 'canceled') return;
+    }
     const head = await fetch(task.target, { method: 'HEAD', credentials: 'same-origin', cache: 'no-store' });
     if (!head.ok) throw new Error(describeDownloadError(head.status));
     if (task.status === 'canceled') return;
     const headerSize = Number(head.headers.get('Content-Length') || 0);
     const effectiveSize = headerSize > 0 ? headerSize : Number(task.size || 0);
+    let saveHandle = picked.handle;
+
+    if (!saveHandle && effectiveSize >= SW_DOWNLOAD_THRESHOLD && task.status !== 'canceled') {
+      // Size was unknown at click time (or below the hint): try the chunked save path now.
+      const late = await pickFsaSaveHandle(task);
+      if (late.canceled) {
+        if (task.status === 'canceled') return;
+        task.status = 'canceled';
+        task.speed = 0;
+        task.error = '';
+        task.updatedAt = Date.now();
+        saveTransferHistory();
+        refreshTransferUI();
+        showSnackbar('已取消选择保存位置');
+        return;
+      }
+      if (task.status === 'canceled') return;
+      saveHandle = late.handle;
+    }
+    if (saveHandle) {
+      startFsaDownload(task, saveHandle, effectiveSize || task.size || 0);
+      return;
+    }
+
     let finalUrl = task.target;
     let viaSw = false;
     if (effectiveSize >= SW_DOWNLOAD_THRESHOLD) {
@@ -2267,6 +2679,13 @@ async function prepareAndHandDownload(task) {
           + '&id=' + encodeURIComponent(task.id)
           + '&rid=' + encodeURIComponent(task.runId);
         viaSw = true;
+      } else {
+        // Without chunking, a direct manifest download is limited to ~50 part subrequests on the
+        // Workers free plan; do not start a download that would fail part-way through.
+        const manifestParts = Number(head.headers.get('X-R2-Parts') || 0);
+        if (manifestParts > 40) {
+          throw new Error('当前浏览器不支持大文件分段保存，请使用桌面版 Chrome / Edge 并刷新页面后重试');
+        }
       }
     }
     if (task.status === 'canceled') return;
@@ -2277,6 +2696,7 @@ async function prepareAndHandDownload(task) {
     task._lastPersistAt = 0;
     task.status = viaSw ? 'running' : 'handed';
     task.viaSw = viaSw;
+    task.mode = viaSw ? 'sw' : 'direct';
     task.error = '';
     task.updatedAt = Date.now();
     saveTransferHistory();
@@ -2299,7 +2719,7 @@ function trackBatchDownload(zipName) {
   ensureTransferUI();
   const task = createTransferTask({
     type: 'download', name: zipName || 'download.zip', path: '', target: '',
-    size: 0, loaded: 0, status: 'handed', error: '', viaSw: false
+    size: 0, loaded: 0, status: 'handed', error: '', viaSw: false, mode: 'direct'
   });
   saveTransferHistory();
   refreshTransferUI();
@@ -4730,8 +5150,8 @@ async function clearDriveBackground() {
 function logout() { fetch('/api/logout', { method: 'POST', headers: CSRF_HEADER }).then(() => location.href = '/login'); }
 
 // ── Version Check ──
-const CURRENT_VERSION = '1.3.2';
-const CURRENT_VERSION_CODE = 132;
+const CURRENT_VERSION = '1.3.3';
+const CURRENT_VERSION_CODE = 133;
 const VERSION_CHECK_INTERVAL = 30 * 60 * 1000; // 30 minutes between auto checks
 
 async function checkVersionUpdate(force = false) {
@@ -8187,6 +8607,7 @@ async function manifestResponse(request, manifest, env, options = {}) {
     etag,
     range
   });
+  if (Array.isArray(manifest.parts)) headers.set('X-R2-Parts', String(manifest.parts.length));
   const body = request.method === 'HEAD' ? null : await streamManifestFile(manifest, env, options.R2, range);
   return new Response(body, {
     status: range ? 206 : 200,
@@ -8589,7 +9010,10 @@ function zipDownloadHeadResponse(zipName = 'download.zip') {
 // Workers free-tier subrequest limit (a 4.7 GB / 32 MB-part file needs ~150 part reads in total).
 function r2DriveDownloadWorker() {
   var SW_PREFIX = '/__r2dl';
-  var CHUNK_SIZE = 64 * 1024 * 1024;
+  // 32 MiB per upstream range keeps each Worker invocation well below the Workers free plan CPU
+  // and subrequest limits even when the file is stored in small manifest parts.
+  var CHUNK_SIZE = 32 * 1024 * 1024;
+  var MAX_RANGE_RETRIES = 4;
   var ALLOWED_TARGETS = ['/api/download', '/api/share-download'];
   // Active relay controls keyed by download task id (page generated), used by pause / resume / cancel.
   var controls = Object.create(null);
@@ -8614,6 +9038,7 @@ function r2DriveDownloadWorker() {
       if (data.rid && ctrl.rid && data.rid !== ctrl.rid) return;
       if (data.action === 'pause') {
         ctrl.paused = true;
+        if (ctrl.abortActive) { try { ctrl.abortActive(); } catch (_) {} }
       } else if (data.action === 'resume') {
         ctrl.paused = false;
         ctrl.wake();
@@ -8741,6 +9166,7 @@ function r2DriveDownloadWorker() {
     var activeAbort = null;
     var chunkRemaining = 0;
     var lastReportAt = 0;
+    var rangeRetries = 0;
 
     var ctrl = {
       rid: rid,
@@ -8777,95 +9203,122 @@ function r2DriveDownloadWorker() {
       if (abort) { try { abort.abort(); } catch (_) {} }
       if (reader) { try { reader.cancel().catch(function () {}); } catch (_) {} }
     }
+    ctrl.abortActive = closeActive;
+
+    function isFatalRangeStatus(status) {
+      return status === 400 || status === 401 || status === 403 || status === 404 ||
+        status === 410 || status === 413 || status === 416;
+    }
 
     var stream = new ReadableStream({
       async pull(controller) {
-        try {
-          while (!cancelled) {
-            if (ctrl.cancelled) {
-              closeActive();
-              throw new Error('download canceled');
-            }
-            if (ctrl.paused) {
-              // Drop the in-flight upstream range request so the pause does not hold a Worker
-              // stream open, keep the exact byte offset in chunkRemaining, and wait for resume.
-              closeActive();
-              report(true);
-              await new Promise(function (resolve) { ctrl.waiters.push(resolve); });
-              continue;
-            }
-            if (!activeReader) {
-              if (chunkRemaining <= 0 && nextOffset > end) {
-                cleanupControl();
-                notifyClient(dlId, rid, { type: 'r2dl-done', loaded: start + sent, total: total });
-                controller.close();
+        while (!cancelled) {
+          try {
+            while (!cancelled) {
+              if (ctrl.cancelled) {
+                closeActive();
+                throw new Error('download canceled');
+              }
+              if (ctrl.paused) {
+                // Drop the in-flight upstream range request so the pause does not hold a Worker
+                // stream open, keep the exact byte offset in chunkRemaining, and wait for resume.
+                closeActive();
+                report(true);
+                await new Promise(function (resolve) { ctrl.waiters.push(resolve); });
+                continue;
+              }
+              if (!activeReader) {
+                if (chunkRemaining <= 0 && nextOffset > end) {
+                  cleanupControl();
+                  notifyClient(dlId, rid, { type: 'r2dl-done', loaded: start + sent, total: total });
+                  controller.close();
+                  return;
+                }
+                var chunkStart;
+                var chunkEnd;
+                if (chunkRemaining > 0) {
+                  // Resuming a paused or failed chunk: ask only for the bytes not delivered yet.
+                  chunkEnd = nextOffset - 1;
+                  chunkStart = chunkEnd - chunkRemaining + 1;
+                } else {
+                  chunkStart = nextOffset;
+                  chunkEnd = Math.min(end, chunkStart + CHUNK_SIZE - 1);
+                  nextOffset = chunkEnd + 1;
+                  chunkRemaining = chunkEnd - chunkStart + 1;
+                }
+                activeAbort = new AbortController();
+                var res = await fetch(target.href, {
+                  method: 'GET',
+                  credentials: 'same-origin',
+                  cache: 'no-store',
+                  headers: { 'Range': 'bytes=' + chunkStart + '-' + chunkEnd },
+                  signal: activeAbort.signal
+                });
+                if (cancelled) { closeActive(); return; }
+                if (res.status !== 206 || !res.body) {
+                  if (res.body) { try { res.body.cancel().catch(function () {}); } catch (_) {} }
+                  var rangeErr = new Error('download range request failed: HTTP ' + res.status);
+                  rangeErr.fatal = isFatalRangeStatus(res.status);
+                  throw rangeErr;
+                }
+                activeReader = res.body.getReader();
+              }
+
+              var result = await activeReader.read();
+              if (cancelled) { closeActive(); return; }
+              if (ctrl.paused) { closeActive(); return; }
+              if (result.done) {
+                var missing = chunkRemaining;
+                closeActive();
+                if (missing > 0) throw new Error('download chunk ended early (' + missing + ' bytes missing)');
+                continue;
+              }
+              var value = result.value;
+              if (!value || !value.byteLength) continue;
+              var out = value;
+              if (out.byteLength >= chunkRemaining) {
+                if (out.byteLength > chunkRemaining) out = out.subarray(0, chunkRemaining);
+                chunkRemaining = 0;
+                var finished = activeReader;
+                var finishedAbort = activeAbort;
+                activeReader = null;
+                activeAbort = null;
+                controller.enqueue(out);
+                sent += out.byteLength;
+                rangeRetries = 0;
+                report(false);
+                if (finishedAbort) { try { finishedAbort.abort(); } catch (_) {} }
+                if (finished) { try { finished.cancel().catch(function () {}); } catch (_) {} }
                 return;
               }
-              var chunkStart;
-              var chunkEnd;
-              if (chunkRemaining > 0) {
-                // Resuming a paused chunk: ask only for the bytes not delivered yet.
-                chunkEnd = nextOffset - 1;
-                chunkStart = chunkEnd - chunkRemaining + 1;
-              } else {
-                chunkStart = nextOffset;
-                chunkEnd = Math.min(end, chunkStart + CHUNK_SIZE - 1);
-                nextOffset = chunkEnd + 1;
-                chunkRemaining = chunkEnd - chunkStart + 1;
-              }
-              activeAbort = new AbortController();
-              var res = await fetch(target.href, {
-                method: 'GET',
-                credentials: 'same-origin',
-                cache: 'no-store',
-                headers: { 'Range': 'bytes=' + chunkStart + '-' + chunkEnd },
-                signal: activeAbort.signal
-              });
-              if (cancelled) { closeActive(); return; }
-              if (res.status !== 206 || !res.body) {
-                if (res.body) { try { res.body.cancel().catch(function () {}); } catch (_) {} }
-                throw new Error('download range request failed: HTTP ' + res.status);
-              }
-              activeReader = res.body.getReader();
-            }
-
-            var result = await activeReader.read();
-            if (cancelled) { closeActive(); return; }
-            if (result.done) {
-              var missing = chunkRemaining;
-              closeActive();
-              if (missing > 0) throw new Error('download chunk ended early (' + missing + ' bytes missing)');
-              continue;
-            }
-            var value = result.value;
-            if (!value || !value.byteLength) continue;
-            var out = value;
-            if (out.byteLength >= chunkRemaining) {
-              if (out.byteLength > chunkRemaining) out = out.subarray(0, chunkRemaining);
-              chunkRemaining = 0;
-              var finished = activeReader;
-              var finishedAbort = activeAbort;
-              activeReader = null;
-              activeAbort = null;
+              chunkRemaining -= out.byteLength;
               controller.enqueue(out);
               sent += out.byteLength;
+              rangeRetries = 0;
               report(false);
-              if (finishedAbort) { try { finishedAbort.abort(); } catch (_) {} }
-              if (finished) { try { finished.cancel().catch(function () {}); } catch (_) {} }
               return;
             }
-            chunkRemaining -= out.byteLength;
-            controller.enqueue(out);
-            sent += out.byteLength;
-            report(false);
-            return;
-          }
-        } catch (err) {
-          closeActive();
-          cleanupControl();
-          if (!cancelled) {
-            notifyClient(dlId, rid, { type: 'r2dl-error', error: String((err && err.message) || err || 'download failed') });
-            try { controller.error(err); } catch (_) {}
+          } catch (err) {
+            closeActive();
+            if (cancelled) return;
+            if (ctrl.cancelled) {
+              cleanupControl();
+              notifyClient(dlId, rid, { type: 'r2dl-error', error: 'download canceled' });
+              try { controller.error(err); } catch (_) {}
+              return;
+            }
+            if (ctrl.paused) continue;
+            if ((err && err.fatal) || rangeRetries >= MAX_RANGE_RETRIES) {
+              cleanupControl();
+              notifyClient(dlId, rid, { type: 'r2dl-error', error: String((err && err.message) || err || 'download failed') });
+              try { controller.error(err); } catch (_) {}
+              return;
+            }
+            rangeRetries++;
+            report(true);
+            await new Promise(function (resolve) {
+              setTimeout(resolve, Math.min(2500, 300 * Math.pow(2, rangeRetries - 1)));
+            });
           }
         }
       },

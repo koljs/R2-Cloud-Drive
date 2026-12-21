@@ -506,13 +506,13 @@ function ifRangeAllowsRange(request, etag) { /* If-Range 不匹配则忽略 Rang
 - 所有下载响应统一带 `Accept-Ranges: bytes`、`Content-Length`、`Content-Disposition: attachment`、`X-Content-Type-Options: nosniff`，有 ETag 时一并返回。
 - 文件夹 ZIP 下载的 `HEAD` 返回附件头但不生成 ZIP 流（`zipDownloadHeadResponse`）。
 
-前端大文件下载（v1.3.0 重写）：
+前端大文件下载（v1.3.3 重写）：
 
-- 不再使用 `showSaveFilePicker` / `downloadInRanges` 页面内分段保存，所有下载都交给浏览器原生下载管理器，浏览器下载面板里能看到任务与进度。
 - 小文件（< 64 MiB）直接 `<a download>` 指向 `/api/download`，浏览器原生下载。
-- 大文件（>= 64 MiB）先注册同源 Service Worker（`/sw.js`），再把隐藏 iframe 导航到 `/__r2dl?u=<目标下载地址>`；SW 返回 `Content-Disposition: attachment` 的流式响应，由浏览器接管下载。
-- SW 每次对外只发起一个 64 MiB 的 Range 子请求（`CHUNK_SIZE = 64 * 1024 * 1024`），把大文件拆成多次 Worker 调用，规避 Workers 免费版单次请求子请求数限制。
+- 大文件（>= 64 MiB）优先走页面内分段保存（File System Access API）：`showSaveFilePicker()` 选择保存位置后，由页面按 16 MiB Range 分块请求 `/api/download` 并写入 `FileSystemWritableFileStream`，传输中心显示进度/速度并支持暂停 / 继续 / 取消 / 重试；不依赖 Service Worker，因此不受 Chrome 5 分钟 SW 存活上限影响，每个 Worker 调用只读取 1~2 个分片，不会触达 Workers 免费版 50 子请求上限。
+- 浏览器不支持 `showSaveFilePicker` 时回退到下载加速 Service Worker（`/sw.js`）：隐藏 iframe 导航到 `/__r2dl?u=<目标下载地址>`，SW 返回 `Content-Disposition: attachment` 的流式响应，由浏览器接管下载；SW 每次发起 32 MiB 的 Range 子请求，失败自动重试 4 次。
 - 不能使用 `<a download>` 指向 `/__r2dl`：Chromium 会绕过 Service Worker 直接请求网络，导致 404。必须用 iframe 导航触发 SW 拦截，且 iframe 需保留到任务结束，提前移除会中断下载。
+- 直连整文件下载在有外部节点的分布式场景下最多只能取约 50 个分片（约 1.6GB），因此大文件直连前会通过响应头 `X-R2-Parts` 判断分片数，超过 40 时直接提示使用支持分段保存的浏览器，避免下载到一半失败。
 
 ## 9. 存储节点模式
 
@@ -867,7 +867,7 @@ Content-Type: application/json
 - `/sw.js` 由 `serviceWorkerSource()` 返回，内容为 `r2DriveDownloadWorker.toString()`，带 `Service-Worker-Allowed: /`、`no-cache`。
 - 只拦截同源且 `pathname === '/__r2dl'` 的 GET/HEAD 请求；`u` 参数只允许同源 `/api/download` 与 `/api/share-download`（`ALLOWED_TARGETS`）。
 - 处理流程：`HEAD` 目标获取 `Content-Length` / `Accept-Ranges` / `ETag` / `Content-Disposition`；解析请求的 `Range` / `If-Range`；返回带 `Content-Disposition: attachment` 的 `ReadableStream`。
-- 流式读取：每次只发起一个 `CHUNK_SIZE = 64 MiB` 的 Range 子请求，逐块 `controller.enqueue`，结束后关闭 reader / abort 上游；取消时中止上游请求。
+- 流式读取：每次只发起一个 `CHUNK_SIZE = 32 MiB` 的 Range 子请求，逐块 `controller.enqueue`，结束后关闭 reader / abort 上游；取消时中止上游请求。上游失败（网络错误、5xx、分段提前结束）时自动重试剩余字节，最多 4 次（指数退避 300ms ~ 2.5s），4xx 鉴权/不存在类错误立即失败。
 - 关键约束：**必须用 iframe 导航触发**。Chromium 对 `<a download>` 请求不经过 Service Worker，会直接打到 Worker 返回 404；且 iframe 需保留在 DOM 中（`swDownloadFrames` 以任务 id 索引），提前移除会中断下载。重试同一任务时先释放旧 iframe，再创建新的。
 
 ### 18.5 下载任务实时进度与暂停 / 继续 / 取消（v1.3.2）
@@ -879,7 +879,7 @@ Content-Type: application/json
 - 暂停：`pull()` 检测到 `ctrl.paused` 后中止当前上游 Range 请求并保持 `chunkRemaining` 精确记录未发送字节，然后挂起等待 `resume`；继续时只重新请求剩余字节（`chunkStart = nextOffset - chunkRemaining`），已发送数据不会重复或丢失。暂停不会让 Worker 长连接空挂。
 - 取消：`ctrl.cancelled = true` 唤醒挂起的 `pull()`，抛出错误让 `controller.error(err)` 终止响应流，浏览器下载变为 canceled，上游 `fetch` 被 abort。
 - 页面侧：`prepareAndHandDownload` 对走 SW 的任务先置为 `running`；`handleDownloadWorkerMessage` 用 run id 过滤旧尝试的消息，更新 `loaded/speed` 并调用 `updateTransferRowDOM`（只改当前行，不整面板重渲染），每秒最多持久化一次；`pauseDownloadTask` / `resumeDownloadTask` / `cancelDownloadTask` 发送控制消息并同步任务状态。
-- 任务按钮：`running`（viaSw）显示暂停 + 取消；`paused` 显示继续 + 取消；`preparing` 显示取消（在交接前打标记，`prepareAndHandDownload` 检测到 `canceled` 就直接返回）；`handed`（浏览器直下）提示在浏览器下载管理器中暂停/取消；`error` / `canceled` 显示重试 + 移除。
+- 任务按钮：`running`（`mode === 'fsa'` 或 `viaSw`）显示暂停 + 取消；`paused` 显示继续 + 取消；`preparing` 显示取消（在交接前打标记，`prepareAndHandDownload` 检测到 `canceled` 就直接返回）；`handed`（浏览器直下）提示在浏览器下载管理器中暂停/取消；`error` / `canceled` 显示重试 + 移除。
 - 侧边栏布局：`.sidebar` 改为固定高度弹性列，导航项包在 `.sidebar-scroll`（`flex:1; min-height:0; overflow-y:auto`）内，`.storage-info` 设为 `flex-shrink:0` 并固定在底部，新增菜单项只让导航区滚动，不再把容量卡片挤出视口。
 
 
@@ -897,3 +897,33 @@ Content-Type: application/json
 - 任意分段打开失败、读取失败、节点不返回 206 / 长度不匹配：`writable.abort(err)`，下载显式失败而不是返回短文件。
 - 本地测试用 `tests/helpers.mjs` 中的 `FixedLengthStream` polyfill 校验长度；`probe-truncate-detect2.mjs` 把首个分片对象缩短后，下载会显式报错（`other side closed` / length mismatch），`detected = true`。
 - 300MB 跨主控 R2 + 外部节点、10 个 2MiB 分片的多段下载 SHA-256 一致；67MiB 端到端下载 SHA-256 一致。
+
+
+### 18.6 数 GB 文件下载中途失败修复（v1.3.3）：页面内分段保存
+
+现象：4.71GB 视频下载到约 1.65GB 时失败。
+
+根因有两层，分别对应两条下载路径：
+
+- **Service Worker 长流路径**：Chromium 对 Service Worker 有硬性的约 5 分钟存活上限（即使正在 `FetchEvent.respondWith()` 流式输出也会被终止），按几 MB/s 的速度到 5 分钟正好在 1~2GB 左右被中断；Firefox 也有类似上限。
+- **直连整文件路径**：Workers 免费版每次调用最多 50 个外部子请求（`fetch` 到外部存储节点；R2/KV/D1 等内部服务另计）。4.71GB 分布式文件按 32 MiB 分片约 151 片，单次请求流式拼接会在约第 50 片（50 × 32 MiB ≈ 1.6GB）处耗尽子请求预算而失败，与 1.65GB 的失败位置吻合。旧逻辑在 SW 未接管时会静默回退直连，因此触发该上限。
+
+修复：
+
+- 大文件（>= 64 MiB）在支持 File System Access API 的 Chrome / Edge 桌面版上改用**页面内分段保存**（`startFsaDownload` / `fsaRunLoop` / `fsaTransferChunk`）：
+  - `showSaveFilePicker({ suggestedName })` 在点击的用户激活期内立即调用（文件大小已知时先选保存位置再发 HEAD；大小未知时 HEAD 后若激活仍有效也走此路径）。
+  - 每块 16 MiB：`GET /api/download` 带 `Range: bytes=<loaded>-<end>`，校验 `206`、`Content-Range` 精确匹配；读到的字节 `await writable.write(chunk)` 并累加 `loaded`。
+  - 任意分段失败（网络、5xx、提前结束、范围不符）自动重试最多 5 次（指数退避 300ms~3s），重试只请求 `task.loaded` 之后的剩余字节，不重复不丢失；4xx（401/403/404/410/416 等）立即失败。
+  - 暂停：`run.paused = true` 并 `AbortController.abort()` 当前请求，已完成字节已在磁盘，进度冻结；继续时从 `task.loaded` 重新请求剩余范围。取消/移除：`disposeFsaRun` 唤醒循环并通过 `writable.abort()` 丢弃临时写入。重试：错误时保留打开的 writable 与断点，点击重试直接从 `task.loaded` 继续。
+  - 每个 Worker 调用只处理 16 MiB（通常 1~2 个 manifest 分片），不触发 50 子请求上限，也不会消耗超过 10ms CPU；整个过程不经过 Service Worker，完全避开 5 分钟 SW 存活限制。
+  - 任务 `mode = 'fsa'`，`transferActionButtons` / `pauseDownloadTask` / `resumeDownloadTask` / `cancelDownloadTask` / `retryDownloadTask` 按 `mode` 分流；SW 消息处理对 `mode === 'fsa'` 的任务忽略，避免旧尝试串消息。
+- Service Worker 回退路径（无 FSA 环境）改为 32 MiB 分块并在 `pull()` 内加入分段重试（最多 4 次，剩余范围精确续传；暂停时立即 abort 当前上游请求）；收到暂停消息会立刻 `ctrl.abortActive()`，不再等下一块数据。
+- 直连兜底保护：`manifestResponse` 增加响应头 `X-R2-Parts`；`prepareAndHandDownload` 在无法用 FSA 也无法用 SW 且分片数 > 40 时直接报错提示改用桌面版 Chrome / Edge，而不是启动一个会在 1.6GB 处失败的下载。
+
+验证（`probe-fsa-download.mjs`，96MiB、8MiB 分片、伪 `showSaveFilePicker`）：
+- 下载中暂停进度冻结（16777216 → 16777216），继续后恢复增长；
+- 注入一次 HTTP 500 后自动重试成功，任务保持下载中；
+- 取消后 writer 被 abort、任务显示已取消；
+- 重试后完整落盘：100675641 字节、SHA-256 与源一致，最大 Range 16,777,216 字节；
+- 选择保存位置时取消 → 任务标记已取消，无报错；
+- 页面零错误；旧回归（67MiB SW 端到端、260MiB SW 暂停/取消/重试、300MiB 跨节点、截断检测）全部通过。
