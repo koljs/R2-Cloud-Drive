@@ -505,6 +505,27 @@ function renderHTML(content, title = 'R2 云盘') {
   #shareModal .share-records { max-height: none; overflow: visible; }
   #shareModal .share-record-meta { overflow-wrap: anywhere; }
   #shareModal .modal-footer { flex-wrap: wrap; }
+  /* 存储节点弹窗：限制在视口内，节点列表与弹窗主体可纵向滚动，避免内容被裁剪 */
+  #storageNodesModal .modal {
+    max-width: 560px; max-height: calc(100dvh - 48px);
+    display: flex; flex-direction: column;
+  }
+  #storageNodesModal .modal-header, #storageNodesModal .modal-footer { flex-shrink: 0; }
+  #storageNodesModal .modal-body {
+    flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain;
+    padding-right: 16px;
+  }
+  #storageNodesModal .node-list {
+    max-height: min(40vh, 320px); overflow-y: auto;
+    margin-bottom: 12px; padding-right: 4px;
+  }
+  @media (max-width: 560px) {
+    #storageNodesModal .node-list { max-height: 34vh; }
+  }
+  /* 矮视口下只保留弹窗主体一层滚动，避免嵌套滚动条 */
+  @media (max-height: 560px) {
+    #storageNodesModal .node-list { max-height: none; overflow: visible; padding-right: 0; }
+  }
   .share-summary .material-icons-round { color: var(--primary); }
   .share-summary-main { min-width: 0; flex: 1; }
   .share-summary-label { font-size: 12px; color: var(--on-surface-variant); margin-bottom: 2px; }
@@ -894,7 +915,7 @@ function renderHTML(content, title = 'R2 云盘') {
   .r2file-view.open { display: flex; }
   .r2file-toolbar { display: flex; align-items: center; gap: 8px; margin-bottom: 10px; }
   .r2file-toolbar .node-row-title { flex: 1; }
-  .r2file-list { display: flex; flex-direction: column; gap: 4px; max-height: 360px; overflow-y: auto; margin-bottom: 12px; }
+  .r2file-list { display: flex; flex-direction: column; gap: 4px; max-height: min(45vh, 360px); overflow-y: auto; margin-bottom: 12px; }
   .r2file-row {
     display: flex; align-items: center; gap: 10px;
     padding: 8px 12px; border-radius: var(--radius-s);
