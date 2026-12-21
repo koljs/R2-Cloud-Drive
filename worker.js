@@ -1350,7 +1350,7 @@ ${content}
 
 <footer class="foot-bar">
   <span class="version-info" id="versionInfo" title="检查更新">
-    <span>v1.3.4</span>
+    <span>v1.3.5</span>
     <span class="version-badge" id="versionBadge">有新版本</span>
     <span class="version-tooltip" id="versionTooltip">
       <div class="version-tooltip-title">版本更新检查</div>
@@ -1485,9 +1485,13 @@ const SW_DOWNLOAD_THRESHOLD = 64 * 1024 * 1024;
 // hide per-request latency (Worker cold start + storage-node hop) and work around single-stream
 // throttling on lossy links, where one connection can sit at tens of KB/s.
 const FSA_UNIT_BYTES = 8 * 1024 * 1024;
-const FSA_CONCURRENCY = 4;
+const FSA_CONCURRENCY = 6;
 const FSA_MAX_RETRIES = 5;
 const FSA_RETRY_BASE_MS = 300;
+// Network chunks are coalesced before each File System Access write: one async write IPC per
+// network chunk caps fast links, while the time threshold keeps progress live on slow links.
+const FSA_WRITE_FLUSH_BYTES = 1024 * 1024;
+const FSA_WRITE_FLUSH_MS = 120;
 const fsaDownloadRuns = new Map(); // taskId -> run state (page-owned chunked save)
 const TRANSFER_STORE_KEY = 'r2drive_transfer_tasks_v1';
 const MAX_TRANSFER_HISTORY = 60;
@@ -1555,6 +1559,48 @@ function trackTransferSpeed(initialLoaded) {
     }
     return speed;
   };
+}
+
+// Shared download speed meter: the page-owned chunked save and the Service Worker relay both
+// report here. Every sample compares against the bytes counted at the PREVIOUS sample over a
+// window of at least SPEED_SAMPLE_MIN_MS, so the number reflects sustained throughput. Updating a
+// "last loaded" value on every chunk while only sampling the clock on some of them (the v1.3.4
+// bug) divided one network chunk by the whole window and showed tens of KB/s on multi-MB/s links.
+const SPEED_SAMPLE_MIN_MS = 250;
+const SPEED_STALE_MS = 1500;
+const SPEED_SMOOTH_WEIGHT = 0.4;
+
+function resetTransferSpeed(task, loaded) {
+  if (!task) return;
+  task._speedLoaded = Math.max(0, Number(loaded ?? task.loaded) || 0);
+  task._speedAt = Date.now();
+  task.speed = 0;
+}
+
+function sampleTransferSpeed(task, loaded, now) {
+  if (!task || !(loaded >= 0)) return;
+  if (!Number.isFinite(task._speedLoaded) || !Number.isFinite(task._speedAt) || !task._speedAt) {
+    resetTransferSpeed(task, loaded);
+    return;
+  }
+  const elapsedMs = now - task._speedAt;
+  if (elapsedMs < SPEED_SAMPLE_MIN_MS) return;
+  const prev = task._speedLoaded;
+  task._speedLoaded = loaded;
+  task._speedAt = now;
+  if (loaded < prev) { task.speed = 0; return; }
+  const instant = (loaded - prev) / (elapsedMs / 1000);
+  // After a stall / retry / pause gap the old average is meaningless: trust the fresh window.
+  if (!(task.speed > 0) || elapsedMs > SPEED_STALE_MS) task.speed = instant;
+  else task.speed = task.speed * (1 - SPEED_SMOOTH_WEIGHT) + instant * SPEED_SMOOTH_WEIGHT;
+}
+
+function transferDisplaySpeed(task) {
+  if (!task || !(task.speed > 0)) return 0;
+  const at = Number(task._speedAt) || 0;
+  // No fresh sample for a while (stalled request or retry backoff): report 0 instead of stale rate.
+  if (at && Date.now() - at > SPEED_STALE_MS + 1000) return 0;
+  return task.speed;
 }
 
 // ── Transfer Center state & persistence ──
@@ -1686,7 +1732,8 @@ function transferSubtitle(task) {
   if (task.status === 'preparing') return task.type === 'download' ? '正在校验并准备下载...' : '正在准备上传...';
   if (task.status === 'queued') return '等待上传' + (task.size > 0 ? ' · ' + formatSize(task.size) : '');
   if (task.status === 'running') {
-    const speedText = task.speed > 0 ? ' · ' + formatSize(task.speed) + '/s' : '';
+    const displaySpeed = transferDisplaySpeed(task);
+    const speedText = displaySpeed > 0 ? ' · ' + formatSize(displaySpeed) + '/s' : '';
     if (task.size > 0) {
       const pct = Math.min(100, Math.floor(task.loaded / task.size * 100));
       return pct + '% · ' + formatSize(task.loaded) + ' / ' + formatSize(task.size) + speedText;
@@ -2032,7 +2079,11 @@ function fsaBuildUnits(total) {
       start: start,
       end: end,
       length: end - start + 1,
-      received: 0,
+      // written = bytes already committed to the writable at this unit's absolute offset.
+      written: 0,
+      // pending = network chunks awaiting one coalesced writable.write (dropped on pause/cancel/error).
+      pending: [],
+      pendingBytes: 0,
       done: false,
       claimed: false,
       stopRequested: false,
@@ -2043,18 +2094,43 @@ function fsaBuildUnits(total) {
   return units;
 }
 
+function dropFsaUnitBuffer(unit) {
+  unit.pending = [];
+  unit.pendingBytes = 0;
+}
+
+// Commits everything buffered for this unit as one positioned write. The write is the only async
+// IPC to the browser's file writer, so batching network chunks here (instead of one write per
+// chunk) keeps fast links fast. Bytes are counted only after the write resolves: a failed write
+// leaves unit.written unchanged and the retry re-fetches exactly the missing tail.
+async function flushFsaUnit(task, run, unit) {
+  if (!unit.pendingBytes) return;
+  let data;
+  if (unit.pending.length === 1) {
+    data = unit.pending[0];
+  } else {
+    data = new Uint8Array(unit.pendingBytes);
+    let offset = 0;
+    for (let i = 0; i < unit.pending.length; i++) {
+      data.set(unit.pending[i], offset);
+      offset += unit.pending[i].byteLength;
+    }
+  }
+  const position = unit.start + unit.written;
+  unit.pending = [];
+  unit.pendingBytes = 0;
+  await run.writable.write({ type: 'write', position, data });
+  unit.written += data.byteLength;
+  run.loaded += data.byteLength;
+  noteFsaProgress(task, run.loaded);
+}
+
 function noteFsaProgress(task, loaded) {
   const now = Date.now();
-  const prevLoaded = Number(task.loaded) || 0;
-  const prevAt = task._lastProgressAt || now;
   task.loaded = loaded;
-  if (loaded < task.size && now - prevAt < 200) return;
-  const elapsed = Math.max(0.05, (now - prevAt) / 1000);
-  if (loaded >= prevLoaded) {
-    const instant = (loaded - prevLoaded) / elapsed;
-    task.speed = task.speed > 0 ? task.speed * 0.65 + instant * 0.35 : instant;
-  }
-  task._lastProgressAt = now;
+  sampleTransferSpeed(task, loaded, now);
+  if (loaded < task.size && now - (task._lastUiAt || 0) < 200) return;
+  task._lastUiAt = now;
   task.updatedAt = now;
   updateTransferRowDOM(task);
   if (now - (task._lastPersistAt || 0) >= 1000) {
@@ -2073,16 +2149,20 @@ async function fsaSleep(run, ms) {
   }
 }
 
-// Fetches one unit (from its already-written offset up to its end) and writes every received piece
-// at its absolute file position. Returns when the unit is done, paused, failed or canceled.
+// Fetches one unit (from its already-written offset up to its end) and commits received pieces at
+// their absolute file positions (coalesced into ~1 MiB / 120 ms writes). Returns when the unit is
+// done, paused, failed or canceled. Buffered bytes that were not committed yet are dropped on
+// pause / cancel / error and fetched again from unit.written, so no byte is duplicated or skipped.
 async function fsaFetchUnit(task, run, unit) {
   let attempts = 0;
   while (!run.canceled && !run.failed) {
     if (run.paused) { await waitFsaRun(run); continue; }
     if (unit.done) return;
     unit.stopRequested = false;
-    const before = unit.received;
-    const from = unit.start + before;
+    const before = unit.written;
+    const from = unit.start + unit.written;
+    const remaining = unit.length - unit.written;
+    if (remaining <= 0) { unit.done = true; return; }
     const controller = new AbortController();
     unit.controller = controller;
     let reader = null;
@@ -2113,6 +2193,8 @@ async function fsaFetchUnit(task, run, unit) {
       }
       reader = res.body.getReader();
       unit.reader = reader;
+      let fetched = 0;
+      let pendingSince = 0;
       while (true) {
         const result = await reader.read();
         if (run.canceled || run.paused || run.failed) {
@@ -2122,23 +2204,29 @@ async function fsaFetchUnit(task, run, unit) {
         if (result.done) break;
         const value = result.value;
         if (!value || !value.byteLength) continue;
-        if (unit.received + value.byteLength > unit.length) throw new Error('服务器返回的数据超出请求范围');
-        await run.writable.write({ type: 'write', position: unit.start + unit.received, data: value });
-        unit.received += value.byteLength;
-        run.loaded += value.byteLength;
-        noteFsaProgress(task, run.loaded);
+        if (fetched + value.byteLength > remaining) throw new Error('服务器返回的数据超出请求范围');
+        fetched += value.byteLength;
+        if (!unit.pendingBytes) pendingSince = Date.now();
+        unit.pending.push(value);
+        unit.pendingBytes += value.byteLength;
+        if (unit.pendingBytes >= FSA_WRITE_FLUSH_BYTES || Date.now() - pendingSince >= FSA_WRITE_FLUSH_MS) {
+          await flushFsaUnit(task, run, unit);
+        }
       }
-      if (run.canceled || run.paused || run.failed) continue;
-      if (unit.received < unit.length) {
-        throw new Error('下载分段提前结束（还差 ' + (unit.length - unit.received) + ' 字节）');
+      if (run.canceled || run.paused || run.failed) { dropFsaUnitBuffer(unit); continue; }
+      // A short body still commits what arrived: the retry resumes from the committed offset.
+      if (unit.pendingBytes) await flushFsaUnit(task, run, unit);
+      if (unit.written < unit.length) {
+        throw new Error('下载分段提前结束（还差 ' + (unit.length - unit.written) + ' 字节）');
       }
       unit.done = true;
       return;
     } catch (err) {
+      dropFsaUnitBuffer(unit);
       if (unit.stopRequested) continue;
       if (run.canceled || run.failed) return;
       if (run.paused) continue;
-      if (unit.received > before) attempts = 0;
+      if (unit.written > before) attempts = 0;
       attempts++;
       if (err && err.fatal) throw err;
       if (attempts > FSA_MAX_RETRIES) {
@@ -2348,8 +2436,9 @@ function startFsaDownload(task, handle, size) {
   task.speed = 0;
   task.error = '';
   task.status = 'running';
-  task._lastProgressAt = Date.now();
+  task._lastUiAt = 0;
   task._lastPersistAt = 0;
+  resetTransferSpeed(task, 0);
   task.updatedAt = Date.now();
   saveTransferHistory();
   refreshTransferUI();
@@ -2407,7 +2496,8 @@ function resumeDownloadTask(task) {
     }
     run.paused = false;
     task.status = 'running';
-    task._lastProgressAt = Date.now();
+    task._lastUiAt = 0;
+    resetTransferSpeed(task, task.loaded);
     task.updatedAt = Date.now();
     saveTransferHistory();
     refreshTransferUI();
@@ -2424,6 +2514,7 @@ function resumeDownloadTask(task) {
     return;
   }
   task.status = 'running';
+  resetTransferSpeed(task, task.loaded);
   task.updatedAt = Date.now();
   saveTransferHistory();
   refreshTransferUI();
@@ -2467,20 +2558,7 @@ function updateDownloadTaskProgress(data) {
   const loaded = Math.max(0, Number(data.loaded) || 0);
   const total = Math.max(0, Number(data.total) || 0);
   const now = Date.now();
-  if (task.status === 'running') {
-    const prevLoaded = Number(task.loaded) || 0;
-    const prevAt = task._lastProgressAt || 0;
-    if (prevAt > 0 && loaded >= prevLoaded) {
-      const elapsed = (now - prevAt) / 1000;
-      if (elapsed >= 0.25) {
-        const instant = (loaded - prevLoaded) / Math.max(elapsed, 0.001);
-        task.speed = task.speed > 0 ? task.speed * 0.65 + instant * 0.35 : instant;
-        task._lastProgressAt = now;
-      }
-    } else {
-      task._lastProgressAt = now;
-    }
-  }
+  if (task.status === 'running') sampleTransferSpeed(task, loaded, now);
   task.loaded = loaded;
   if (total > 0) task.size = total;
   task.updatedAt = now;
@@ -2662,8 +2740,8 @@ function retryDownloadTask(task) {
       run.paused = false;
       task.status = 'running';
       task.error = '';
-      task.speed = 0;
-      task._lastProgressAt = Date.now();
+      task._lastUiAt = 0;
+      resetTransferSpeed(task, task.loaded);
       task.updatedAt = Date.now();
       saveTransferHistory();
       refreshTransferUI();
@@ -2712,15 +2790,15 @@ function startDownloadByTarget(target, filename, size, existingId, sourcePath) {
     task.target = target;
     task.size = Number(size) || task.size || 0;
     task.loaded = 0;
-    task.speed = 0;
     task.status = 'preparing';
     task.error = '';
     task.viaSw = false;
     task.mode = '';
     task.runId = '';
     task._activeRun = null;
-    task._lastProgressAt = 0;
+    task._lastUiAt = 0;
     task._lastPersistAt = 0;
+    resetTransferSpeed(task, 0);
     task.updatedAt = Date.now();
     transferTasks = [task].concat(transferTasks.filter(function(t) { return t.id !== task.id; }));
   }
@@ -2816,9 +2894,9 @@ async function prepareAndHandDownload(task) {
     if (task.status === 'canceled') return;
     task.size = effectiveSize || task.size;
     task.loaded = 0;
-    task.speed = 0;
-    task._lastProgressAt = 0;
+    task._lastUiAt = 0;
     task._lastPersistAt = 0;
+    resetTransferSpeed(task, 0);
     task.status = viaSw ? 'running' : 'handed';
     task.viaSw = viaSw;
     task.mode = viaSw ? 'sw' : 'direct';
@@ -5275,8 +5353,8 @@ async function clearDriveBackground() {
 function logout() { fetch('/api/logout', { method: 'POST', headers: CSRF_HEADER }).then(() => location.href = '/login'); }
 
 // ── Version Check ──
-const CURRENT_VERSION = '1.3.4';
-const CURRENT_VERSION_CODE = 134;
+const CURRENT_VERSION = '1.3.5';
+const CURRENT_VERSION_CODE = 135;
 const VERSION_CHECK_INTERVAL = 30 * 60 * 1000; // 30 minutes between auto checks
 
 async function checkVersionUpdate(force = false) {

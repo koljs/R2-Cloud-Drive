@@ -912,7 +912,7 @@ Content-Type: application/json
 
 - 大文件（>= 64 MiB）在支持 File System Access API 的 Chrome / Edge 桌面版上改用**页面内分段保存**（`startFsaDownload` / `fsaRunLoop` / `fsaTransferChunk`）：
   - `showSaveFilePicker({ suggestedName })` 在点击的用户激活期内立即调用（文件大小已知时先选保存位置再发 HEAD；大小未知时 HEAD 后若激活仍有效也走此路径）。
-  - 每块 16 MiB：`GET /api/download` 带 `Range: bytes=<loaded>-<end>`，校验 `206`、`Content-Range` 精确匹配；读到的字节 `await writable.write(chunk)` 并累加 `loaded`。（v1.3.4 起改为 8 MiB 单元 × 最多 4 并发，见 §18.7。）
+  - 每块 16 MiB：`GET /api/download` 带 `Range: bytes=<loaded>-<end>`，校验 `206`、`Content-Range` 精确匹配；读到的字节 `await writable.write(chunk)` 并累加 `loaded`。（v1.3.4 起改为 8 MiB 单元多路并发；v1.3.5 起为最多 6 并发 + 约 1 MiB / 120ms 合并写入，见 §18.7、§18.8。）
   - 任意分段失败（网络、5xx、提前结束、范围不符）自动重试最多 5 次（指数退避 300ms~3s），重试只请求 `task.loaded` 之后的剩余字节，不重复不丢失；4xx（401/403/404/410/416 等）立即失败。
   - 暂停：`run.paused = true` 并 `AbortController.abort()` 当前请求，已完成字节已在磁盘，进度冻结；继续时从 `task.loaded` 重新请求剩余范围。取消/移除：`disposeFsaRun` 唤醒循环并通过 `writable.abort()` 丢弃临时写入。重试：错误时保留打开的 writable 与断点，点击重试直接从 `task.loaded` 继续。
   - 每个 Worker 调用只处理 16 MiB（通常 1~2 个 manifest 分片），不触发 50 子请求上限，也不会消耗超过 10ms CPU；整个过程不经过 Service Worker，完全避开 5 分钟 SW 存活限制。
@@ -929,7 +929,7 @@ Content-Type: application/json
 - 页面零错误；旧回归（67MiB SW 端到端、260MiB SW 暂停/取消/重试、300MiB 跨节点、截断检测）全部通过。
 
 
-### 18.7 大文件下载只有几十 KB/s：原因排查与多连接并行（v1.3.4）
+### 18.7 大文件下载只有几十 KB/s：原因排查与多连接并行（v1.3.4，v1.3.5 调整）
 
 代码里没有任何人为限速或 sleep。逐跳看带宽：浏览器 ↔ Cloudflare 边缘（Worker）↔ 主控 R2 / 外部存储节点。任一跳是瓶颈，整个下载就只有该跳的速度；分段保存只是按顺序搬运字节，不会放大也不会缩小带宽。
 
@@ -951,3 +951,36 @@ v1.3.4 改动（页面内分块保存引擎重写）：
 - 每个 8 MiB 请求只对应 1 个 32 MiB manifest 分片，仍是每次 Worker 调用 1 个外部子请求，免费版限制依旧安全。
 
 验证（`probe-fsa-download.mjs`，96MiB、8MiB 分片、4 线程模拟延迟 + 注入 500 + 末单元刻意挂起）：暂停后进度冻结（32MiB 不变）、继续恢复、注入 500 自动重试成功、取消后 writer aborted、重试后 100,675,641 字节 SHA-256 一致且写入字节总数 == 文件大小（无重叠无缺口）、最大 Range 8,388,608 字节、picker 取消为已取消、pageErrors 为空；回归 e2e（67MiB SW 路径）、300MB 跨节点、截断检测全部通过。
+
+> v1.3.5 起并发上限由 4 提升到 6，并改为合并写入；速度显示口径重写，详见 §18.8。
+
+
+### 18.8 速度显示严重偏低与 FSA 写入开销修复（v1.3.5）
+
+现象：升级到 v1.3.4 后，传输中心显示速度只有十几~几十 KB/s，体感比浏览器原生下载（几 MB/s）慢很多；实际字节仍在持续写入。
+
+根因（显示口径 bug，`noteFsaProgress`）：
+
+- 旧实现每次收到网络分块都先执行 `task.loaded = loaded`，但只有距离上次采样超过 200ms 的那一次才更新 `_lastProgressAt` 并计算速度。
+- 于是到采样时刻，`prevLoaded = task.loaded` 取到的是**上一次分块**的已传字节（也就是 10~30ms 前的那个分块），而 `elapsed` 却是距上次采样的 200ms+。`instant = 单个分块大小 / 0.2s`，与真实吞吐无关：在真实 3~10 MB/s 的链路上，64KB 分块会被算成约 320 KB/s，16KB 分块只有约 80 KB/s，SMALL 尾块甚至只有十几 KB/s。
+- 初始测速在 `probe-fsa-download.mjs` 中同样复现：实际约 20 MB/s 的本地下载，旧代码显示 1.67 MB/s / 378 KB/s；修复后同场景显示 27 MB/s。
+
+v1.3.5 改动：
+
+- 新增统一测速器 `resetTransferSpeed` / `sampleTransferSpeed` / `transferDisplaySpeed`：
+  - 只在采样点（间隔 >= 250ms）比较 `loaded` 与 `_speedLoaded`（上一次采样保存的字节），计算窗口真实增量；
+  - 平滑权重 0.4；若距上次采样超过 1500ms（停顿、暂停、重试退避），丢弃旧均值直接用新窗口增量；
+  - `transferDisplaySpeed` 在超过 2.5s 没有新采样时显示 0，不再把陈旧速度挂在界面上；
+  - FSA 与 Service Worker 两条进度来源都走同一测速器；启动 / 继续 / 重试时各自 `resetTransferSpeed`。
+- 修复 `noteFsaProgress` 的更新节奏：每个网络块都更新进度与测速，但 DOM 更新仍按 200ms 节流。
+- 合并 FSA 写入，降低每次 `writable.write` 的异步 IPC 开销：
+  - `unit` 新增 `written`（已提交偏移）、`pending` / `pendingBytes`（待写缓冲）；`fsaFetchUnit` 每收到一块先入缓冲，达到 `FSA_WRITE_FLUSH_BYTES = 1 MiB` 或 `FSA_WRITE_FLUSH_MS = 120ms` 才调用一次 `flushFsaUnit`。
+  - `flushFsaUnit` 合并缓冲、按 `unit.start + unit.written` 绝对偏移写入，写成功后才累加 `unit.written` 与 `run.loaded`；暂停 / 取消 / 失败时 `dropFsaUnitBuffer` 丢弃未提交缓冲，重试从 `unit.written` 重新拉取缺失尾部，不重复不丢字节。
+  - 低速链路上每个分块间隔大于 120ms，会逐块立刻写入，进度与测速仍然连续。
+- `FSA_CONCURRENCY` 由 4 提升到 6，进一步掩盖单请求延迟与慢节点跳数。
+
+验证（`probe-fsa-download.mjs` + `probe-speed-accuracy.mjs`）：
+
+- 速度精度：页面注入每 64KB / 20ms 的限速流（6 路合计约 15~19 MB/s），三次采样显示 13.3 / 12.8 / 17.2 MB/s，实测 14.4 / 17.6 / 15.9 MB/s，显示/实测中位数 0.96；修复前同场景会显示 ~0.1~0.3 MB/s。
+- 写入合并：96 MiB 文件共 205 次 `writable.write`（约 1573 个网络分块），平均 491 KB/次，最大单次 3.8 MB；写入总字节与文件大小一致。
+- 完整回归：`probe-fsa-download.mjs`（暂停冻结 / 继续 / 注入 500 重试 / 取消 abort / 重试后 SHA-256 一致 / 最大 Range 8 MiB / picker 取消）、`probe-download-control.mjs`（260 MiB SW 控制）、`e2e.mjs`、`probe-300mb.mjs` 全部通过，pageErrors 为空。
