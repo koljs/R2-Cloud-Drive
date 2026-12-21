@@ -1,7 +1,7 @@
 {
-  "version": "1.3.0",
-  "versionCode": 130,
+  "version": "1.3.1",
+  "versionCode": 131,
   "releaseDate": "2026-12-21",
-  "releaseNotes": "新增全局传输中心（上传/下载任务列表、过滤、历史持久化）；所有下载交给浏览器原生下载管理器，>=64 MiB 大文件经同源 Service Worker 按 64 MiB Range 分段加速；上传队列支持并发控制、暂停/继续/取消/重试与断点保留；新增目录搜索与全局拖拽上传。",
+  "releaseNotes": "修复大文件下载被静默截断的问题：分布式文件下载拼接改用 Workers 原生流桥接（FixedLengthStream / IdentityTransformStream），避免免费版 10ms CPU 限制导致 GB 级文件下载几秒后只落地约 10MB；固定长度校验能显式报错而不是返回短文件。",
   "downloadUrl": "https://github.com/koljs/R2-Cloud-Drive"
 }

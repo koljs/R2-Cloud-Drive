@@ -1333,7 +1333,7 @@ ${content}
 
 <footer class="foot-bar">
   <span class="version-info" id="versionInfo" title="检查更新">
-    <span>v1.3.0</span>
+    <span>v1.3.1</span>
     <span class="version-badge" id="versionBadge">有新版本</span>
     <span class="version-tooltip" id="versionTooltip">
       <div class="version-tooltip-title">版本更新检查</div>
@@ -4520,8 +4520,8 @@ async function clearDriveBackground() {
 function logout() { fetch('/api/logout', { method: 'POST', headers: CSRF_HEADER }).then(() => location.href = '/login'); }
 
 // ── Version Check ──
-const CURRENT_VERSION = '1.3.0';
-const CURRENT_VERSION_CODE = 130;
+const CURRENT_VERSION = '1.3.1';
+const CURRENT_VERSION_CODE = 131;
 const VERSION_CHECK_INTERVAL = 30 * 60 * 1000; // 30 minutes between auto checks
 
 async function checkVersionUpdate(force = false) {
@@ -4569,7 +4569,7 @@ function applyVersionResult(data, checkedAt) {
   const latestCode = Number(data.versionCode || 0);
   const releaseDate = data.releaseDate || '';
   const releaseNotes = data.releaseNotes || '暂无更新说明';
-  const downloadUrl = data.downloadUrl || 'https://github.com/HandsomeMJZ/R2-Cloud-Drive';
+  const downloadUrl = data.downloadUrl || 'https://github.com/koljs/R2-Cloud-Drive';
 
   const agoMin = checkedAt ? Math.max(0, Math.floor((Date.now() - checkedAt) / 60000)) : 0;
   const agoStr = agoMin < 1 ? '刚刚' : (agoMin + ' 分钟前');
@@ -8172,7 +8172,7 @@ function buildSkillZipResponse(origin) {
 
 const MAX_ZIP_FILES = 1000;
 // 版本检查上游（服务端 /api/version-check 代理用）
-const UPSTREAM_VERSION_URL = 'https://raw.githubusercontent.com/HandsomeMJZ/R2-Cloud-Drive/refs/heads/main/version.json';
+const UPSTREAM_VERSION_URL = 'https://raw.githubusercontent.com/koljs/R2-Cloud-Drive/refs/heads/main/version.json';
 
 function openVirtualFileContent(env, R2, entry) {
   return (async () => {
@@ -8646,19 +8646,19 @@ async function resolveManifestParts(manifest, env) {
   });
 }
 
-async function openR2PartStream(R2, part, range) {
+async function openR2PartBody(R2, part, range) {
   if (!R2) throw new Error('missing R2 binding');
   const obj = await R2.get(part.key, r2RangeOptions(range));
   if (!obj || !obj.body) throw new Error('main part not found');
   return {
-    reader: obj.body.getReader(),
+    body: obj.body,
     abort: null
   };
 }
 
-// Opens a ranged stream for one manifest segment on an external storage node.
+// Opens a ranged body for one manifest segment on an external storage node.
 // Retries only happen before the first byte is handed to the client, so a retry can never duplicate data.
-async function openNodePartStream(part, range) {
+async function openNodePartBody(part, range) {
   if (!part.nodeUrl || !part.token) throw new Error('missing node credentials');
   let lastError;
   for (let attempt = 0; attempt < DOWNLOAD_NODE_FETCH_RETRIES; attempt++) {
@@ -8682,7 +8682,7 @@ async function openNodePartStream(part, range) {
         throw new Error(`node part range length mismatch: ${declaredLength}/${range.length}`);
       }
       return {
-        reader: res.body.getReader(),
+        body: res.body,
         abort: () => controller.abort()
       };
     } catch (err) {
@@ -8726,77 +8726,64 @@ function buildManifestSegments(parts, byteRange, segmentSize) {
   return segments;
 }
 
-async function openManifestSegmentStream(R2, part, range) {
+async function openManifestSegmentBody(R2, part, range) {
   if (part.storageType === 'r2' || part.nodeId === MAIN_STORAGE_NODE_ID) {
-    return openR2PartStream(R2, part, range);
+    return openR2PartBody(R2, part, range);
   }
-  return openNodePartStream(part, range);
+  return openNodePartBody(part, range);
 }
 
-// Streams manifest parts straight through without buffering a whole segment in Worker memory.
-// Only one network chunk is held at a time, which keeps memory flat for multi-GB files.
+// Native byte bridge for concatenating manifest parts. On Workers, `new TransformStream()` with no
+// transformer is JS-backed and touches every chunk, while FixedLengthStream / IdentityTransformStream
+// are native: piping R2 / fetch bodies into them moves bytes in native code and costs ~no CPU.
+// This matters on the Workers free plan (10 ms CPU per invocation): a per-chunk JS loop silently
+// truncates a multi-GB download after roughly 10 MB when the isolate is killed mid-stream.
+// FixedLengthStream additionally enforces the exact expected byte count, so a short part / missing
+// segment errors the stream instead of ending as a seemingly complete download.
+function createDownloadBridge(expectedBytes) {
+  if (expectedBytes > 0 && typeof FixedLengthStream === 'function') {
+    return new FixedLengthStream(expectedBytes);
+  }
+  if (typeof IdentityTransformStream === 'function') {
+    return new IdentityTransformStream();
+  }
+  return new TransformStream();
+}
+
+// Streams manifest parts straight through without buffering a whole segment in Worker memory:
+// each part range is piped natively into the bridge and only one part is open at a time.
 function concatManifestPartStreams(parts, R2, byteRange = null, segmentSize = DOWNLOAD_RANGE_SIZE_BYTES) {
   const segments = buildManifestSegments(parts, byteRange, segmentSize);
-  let cancelled = false;
-  let index = 0;
-  let active = null;
-  let remaining = 0;
+  const expectedBytes = segments.reduce((sum, segment) => sum + segment.range.length, 0);
+  const { readable, writable } = createDownloadBridge(expectedBytes);
+  let activeAbort = null;
 
-  function closeActive() {
-    if (!active) return;
-    const current = active;
-    active = null;
-    try { current.abort?.(); } catch (_) {}
-    try { current.reader.cancel().catch(() => {}); } catch (_) {}
-  }
-
-  return new ReadableStream({
-    async pull(controller) {
-      try {
-        while (!cancelled) {
-          if (!active) {
-            if (index >= segments.length) {
-              controller.close();
-              return;
-            }
-            const segment = segments[index++];
-            remaining = segment.range.length;
-            active = await openManifestSegmentStream(R2, segment.part, segment.range);
-            if (cancelled) { closeActive(); return; }
-          }
-
-          const { done, value } = await active.reader.read();
-          if (cancelled) { closeActive(); return; }
-          if (done) {
-            const missing = remaining;
-            closeActive();
-            if (missing > 0) throw new Error(`manifest part range ended early (${missing} bytes missing)`);
-            continue;
-          }
-          if (!value || value.byteLength === 0) continue;
-
-          if (value.byteLength >= remaining) {
-            const chunk = value.byteLength === remaining ? value : value.subarray(0, remaining);
-            remaining = 0;
-            closeActive();
-            controller.enqueue(chunk);
-            return;
-          }
-
-          remaining -= value.byteLength;
-          controller.enqueue(value);
-          return;
-        }
-      } catch (err) {
-        closeActive();
-        controller.error(err);
+  (async () => {
+    try {
+      if (!segments.length) {
+        await writable.close();
+        return;
       }
-    },
-    cancel() {
-      cancelled = true;
-      closeActive();
+      for (let index = 0; index < segments.length; index++) {
+        const segment = segments[index];
+        const last = index === segments.length - 1;
+        const source = await openManifestSegmentBody(R2, segment.part, segment.range);
+        activeAbort = source.abort || null;
+        try {
+          // preventClose keeps the bridge open between parts; the last part closes it (and lets
+          // FixedLengthStream validate the byte count) automatically.
+          await source.body.pipeTo(writable, { preventClose: !last });
+        } finally {
+          activeAbort = null;
+        }
+      }
+    } catch (err) {
+      try { if (activeAbort) activeAbort(); } catch (_) {}
+      try { await writable.abort(err); } catch (_) {}
     }
-  });
+  })();
+
+  return readable;
 }
 
 async function streamManifestFile(manifest, env, R2, byteRange = null) {

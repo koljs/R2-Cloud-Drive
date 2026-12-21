@@ -9,6 +9,26 @@ import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
+// Cloudflare Workers provides FixedLengthStream natively. Polyfill it for Node so local tests
+// exercise the same exact-length enforcement that production uses for manifest downloads.
+if (typeof globalThis.FixedLengthStream !== 'function') {
+  globalThis.FixedLengthStream = class FixedLengthStream extends TransformStream {
+    constructor(expectedLength) {
+      let seen = 0;
+      super({
+        transform(chunk, controller) {
+          seen += chunk.byteLength;
+          if (seen > expectedLength) throw new Error(`FixedLengthStream overflow: ${seen}/${expectedLength}`);
+          controller.enqueue(chunk);
+        },
+        flush() {
+          if (seen !== expectedLength) throw new Error(`FixedLengthStream length mismatch: ${seen}/${expectedLength}`);
+        }
+      });
+    }
+  };
+}
+
 export const REPO_ROOT = path.resolve(__dirname, '..');
 
 /** Load worker.js as an ES module (copy to .mjs so no package.json is required). */

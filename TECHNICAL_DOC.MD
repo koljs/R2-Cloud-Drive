@@ -444,7 +444,7 @@ session key：`r2multipart_session_<uploadId>`，TTL 24 小时。
 | 3 | 按 `partNumber` 排序 → 依次拉取每个 part | — |
 | 3a | `nodeId == "main"` → `R2.get(partKey)` | 主控 R2 |
 | 3b | `nodeId != "main"` → `fetch(nodeUrl + /api/node/part?key=...)` (Bearer token) | 外部节点 |
-| 4 | ReadableStream 流式拼接各 part → 返回给客户端 | Worker 内存 |
+| 4 | 原生流桥接拼接各 part（`FixedLengthStream` / `IdentityTransformStream`）→ 返回给客户端 | 原生管线，不经 JS 逐块处理 |
 
 #### 7.3.5 节点用量追踪
 
@@ -488,10 +488,12 @@ function r2RangeOptions(range) {
 分布式文件下载：
 
 - `manifestResponse` 根据总大小解析 Range，并校验 `If-Range`（v1.3.0）。
-- `openManifestSegmentStream` / `concatManifestPartStreams` 逐段直接流式读取并逐块输出，不再整段缓存（v1.3.0）。
-- 主控 R2 part 用 `openR2PartStream`（`R2.get` + range）读取。
-- 外部节点 part 用 `openNodePartStream` 请求 `/api/node/part?key=...`，带 `Authorization: Bearer <token>`。
-- 内部读取片段默认 32 MiB（`DOWNLOAD_RANGE_SIZE_MB`），输出 chunk 256 KiB；流支持取消时中止上游请求。
+- `concatManifestPartStreams` 用 `createDownloadBridge(expectedBytes)` 创建原生桥：优先 `FixedLengthStream(expectedBytes)`，否则 `IdentityTransformStream()`，最后兜底 `TransformStream()`（v1.3.0 后续修复）。
+- 每个分段由 `openManifestSegmentBody` 返回原始 R2 / `fetch` body，再用 `source.body.pipeTo(writable, { preventClose: !last })` 原生泵送；最后一段自动关闭 writable，触发 `FixedLengthStream` 的字节数校验（v1.3.0 后续修复）。
+- 为什么不用 JS `ReadableStream.pull` 循环逐块 `reader.read()` + `controller.enqueue()`：Workers 免费版单次调用只有 10ms CPU，逐块经过 JS 的转发在半 GB / 多 GB 文件上会烧完 CPU 预算，isolate 被静默终止，响应流在约 10MB 处直接被浏览器当作正常结束，出现「很快下载完成但实际只有 11MB」。原生流桥接几乎不消耗 JS CPU，且长度不符会显式报错。
+- 主控 R2 part 用 `openR2PartBody`（`R2.get` + range）读取。
+- 外部节点 part 用 `openNodePartBody` 请求 `/api/node/part?key=...`，带 `Authorization: Bearer <token>`，校验 206 与 `Content-Length`。
+- 内部读取片段默认 32 MiB（`DOWNLOAD_RANGE_SIZE_MB`）；任一节点请求失败或提前结束会 `writable.abort(err)`，不再静默截断。
 
 统一下载响应头（v1.3.0）：
 
@@ -620,7 +622,7 @@ function isNodeRequestAuthorized(request, env) {
 
 - 前端：`startDownload`、`prepareAndHandDownload`、`triggerNativeBrowserDownload`、`registerDownloadServiceWorker`
 - Service Worker：`r2DriveDownloadWorker`（`/sw.js`、`/__r2dl`）
-- 后端：`storedVirtualFileResponse`、`storedFileResponse`、`manifestResponse`、`streamManifestFile`、`openManifestSegmentStream`、`contentDispositionAttachment`
+- 后端：`storedVirtualFileResponse`、`storedFileResponse`、`manifestResponse`、`streamManifestFile`、`openManifestSegmentBody`、`concatManifestPartStreams`、`contentDispositionAttachment`
 
 想改节点：
 
@@ -868,3 +870,18 @@ Content-Type: application/json
 - 流式读取：每次只发起一个 `CHUNK_SIZE = 64 MiB` 的 Range 子请求，逐块 `controller.enqueue`，结束后关闭 reader / abort 上游；取消时中止上游请求。
 - 关键约束：**必须用 iframe 导航触发**。Chromium 对 `<a download>` 请求不经过 Service Worker，会直接打到 Worker 返回 404；且 iframe 需保留在 DOM 中（`swDownloadFrames` 以任务 id 索引），提前移除会中断下载。重试同一任务时先释放旧 iframe，再创建新的。
 
+
+### 18.4 大文件截断修复：Workers 原生流桥接
+
+现象：下载数 GB 的分布式视频时，浏览器任务很快显示完成，但落地文件只有约 10MB 左右，且没有任何报错。
+
+根因：Workers 免费版每次调用只有 10ms CPU。旧实现 `concatManifestPartStreams` 通过 JS `ReadableStream.pull` 循环 `reader.read()` → `controller.enqueue()` 逐块转发字节，几 GB 文件在免费版会烧完 CPU 预算，isolate 被静默终止，响应流直接结束，浏览器按「正常接收完」处理。
+
+修复：
+
+- `createDownloadBridge(expectedBytes)`：优先用 Workers 原生 `FixedLengthStream(expectedBytes)`，退化到 `IdentityTransformStream()`，最后兜底 `TransformStream()`（仅本地环境 / 兼容分支）。
+- 每个 manifest 分段 `openManifestSegmentBody` 返回原始 `R2ObjectBody.body` 或外部节点 `fetch` 的 `res.body`，通过 `pipeTo(writable, { preventClose: !last })` 原生泵送，字节不经过 JS。
+- 段数多于 1 时用 `preventClose` 保持桥接可写，最后一段 `pipeTo` 自动关闭；`FixedLengthStream` 在字节数不足或超出时抛错。
+- 任意分段打开失败、读取失败、节点不返回 206 / 长度不匹配：`writable.abort(err)`，下载显式失败而不是返回短文件。
+- 本地测试用 `tests/helpers.mjs` 中的 `FixedLengthStream` polyfill 校验长度；`probe-truncate-detect2.mjs` 把首个分片对象缩短后，下载会显式报错（`other side closed` / length mismatch），`detected = true`。
+- 300MB 跨主控 R2 + 外部节点、10 个 2MiB 分片的多段下载 SHA-256 一致；67MiB 端到端下载 SHA-256 一致。
