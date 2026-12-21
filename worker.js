@@ -1350,7 +1350,7 @@ ${content}
 
 <footer class="foot-bar">
   <span class="version-info" id="versionInfo" title="检查更新">
-    <span>v1.3.3</span>
+    <span>v1.3.4</span>
     <span class="version-badge" id="versionBadge">有新版本</span>
     <span class="version-tooltip" id="versionTooltip">
       <div class="version-tooltip-title">版本更新检查</div>
@@ -1481,7 +1481,11 @@ const SW_DOWNLOAD_THRESHOLD = 64 * 1024 * 1024;
 // below the Workers free plan limits (10 ms CPU, 50 subrequests per invocation), and the page
 // itself pumps the bytes so the download is not bound by Chrome's 5-minute Service Worker
 // lifetime. Also gives exact progress, pause/resume and cancel without relying on a SW stream.
-const FSA_CHUNK_BYTES = 16 * 1024 * 1024;
+// 8 MiB range units fetched over up to FSA_CONCURRENCY parallel connections. Parallel units
+// hide per-request latency (Worker cold start + storage-node hop) and work around single-stream
+// throttling on lossy links, where one connection can sit at tens of KB/s.
+const FSA_UNIT_BYTES = 8 * 1024 * 1024;
+const FSA_CONCURRENCY = 4;
 const FSA_MAX_RETRIES = 5;
 const FSA_RETRY_BASE_MS = 300;
 const fsaDownloadRuns = new Map(); // taskId -> run state (page-owned chunked save)
@@ -1500,8 +1504,8 @@ function disposeFsaRun(taskId) {
   run.canceled = true;
   run.paused = false;
   run.failed = false;
-  try { if (run.controller) run.controller.abort(); } catch (_) {}
-  wakeFsaRun(run);
+  abortFsaActive(run);
+  wakeFsaWaiters(run);
 }
 
 function downloadUrl(path) {
@@ -1985,24 +1989,58 @@ function sendDownloadWorkerControl(task, action) {
 }
 
 // ── Page-owned chunked save (File System Access API) ──
-// Large files are fetched as 16 MiB ranges and written straight to the chosen local file. The
-// page drives the loop, so it is not subject to Service Worker lifetime limits and each Worker
-// invocation only reads a handful of manifest parts.
-function wakeFsaRun(run) {
-  const wake = run && run.wake;
-  if (!wake) return;
-  run.wake = null;
-  try { wake(); } catch (_) {}
+// Large files are fetched as small ranged requests and written at their exact file offsets. Up to
+// FSA_CONCURRENCY requests run in parallel, so per-request latency and single-connection throttling
+// no longer cap the whole download at one stream's speed. Pause / cancel abort every in-flight
+// request at once; a failed unit retries only the bytes not written yet, so no byte is duplicated
+// or skipped.
+function wakeFsaWaiters(run) {
+  if (!run || !Array.isArray(run.waiters) || !run.waiters.length) return;
+  const waiters = run.waiters;
+  run.waiters = [];
+  for (let i = 0; i < waiters.length; i++) {
+    try { waiters[i](); } catch (_) {}
+  }
 }
 
 function waitFsaRun(run) {
   if (run.canceled || (!run.paused && !run.failed)) return Promise.resolve();
-  return new Promise(function(resolve) { run.wake = resolve; });
+  return new Promise(function(resolve) { run.waiters.push(resolve); });
 }
 
 function isFatalDownloadStatus(status) {
   return status === 400 || status === 401 || status === 403 || status === 404 ||
     status === 410 || status === 413 || status === 416;
+}
+
+function abortFsaActive(run) {
+  if (!run || !Array.isArray(run.units)) return;
+  for (let i = 0; i < run.units.length; i++) {
+    const unit = run.units[i];
+    if (unit.controller) {
+      unit.stopRequested = true;
+      try { unit.controller.abort(); } catch (_) {}
+    }
+  }
+}
+
+function fsaBuildUnits(total) {
+  const units = [];
+  for (let start = 0; start < total; start += FSA_UNIT_BYTES) {
+    const end = Math.min(total - 1, start + FSA_UNIT_BYTES - 1);
+    units.push({
+      start: start,
+      end: end,
+      length: end - start + 1,
+      received: 0,
+      done: false,
+      claimed: false,
+      stopRequested: false,
+      controller: null,
+      reader: null
+    });
+  }
+  return units;
 }
 
 function noteFsaProgress(task, loaded) {
@@ -2035,17 +2073,18 @@ async function fsaSleep(run, ms) {
   }
 }
 
-// Fetches the current chunk (from task.loaded up to the chunk boundary) and writes each received
-// piece to the local file. A dropped response retries only the bytes not written yet, so no data is
-// duplicated or skipped. Pause / cancel abort the in-flight request immediately.
-async function fsaTransferChunk(task, run) {
-  const end = Math.min(task.size - 1, task.loaded + FSA_CHUNK_BYTES - 1);
-  const expectedEnd = end + 1;
+// Fetches one unit (from its already-written offset up to its end) and writes every received piece
+// at its absolute file position. Returns when the unit is done, paused, failed or canceled.
+async function fsaFetchUnit(task, run, unit) {
   let attempts = 0;
-  while (!run.canceled && !run.paused && !run.failed && task.loaded < expectedEnd) {
-    const before = task.loaded;
+  while (!run.canceled && !run.failed) {
+    if (run.paused) { await waitFsaRun(run); continue; }
+    if (unit.done) return;
+    unit.stopRequested = false;
+    const before = unit.received;
+    const from = unit.start + before;
     const controller = new AbortController();
-    run.controller = controller;
+    unit.controller = controller;
     let reader = null;
     let responseBody = null;
     try {
@@ -2053,13 +2092,13 @@ async function fsaTransferChunk(task, run) {
         method: 'GET',
         credentials: 'same-origin',
         cache: 'no-store',
-        headers: { 'Range': 'bytes=' + before + '-' + end },
+        headers: { 'Range': 'bytes=' + from + '-' + unit.end },
         signal: controller.signal
       });
       responseBody = res.body;
       if (run.canceled || run.paused || run.failed) {
         try { if (res.body) await res.body.cancel(); } catch (_) {}
-        return;
+        continue;
       }
       if (res.status !== 206 || !res.body) {
         try { if (res.body) await res.body.cancel(); } catch (_) {}
@@ -2068,32 +2107,38 @@ async function fsaTransferChunk(task, run) {
         throw err;
       }
       const cr = /^bytes\\s+(\\d+)-(\\d+)\\/(\\d+|\\*)$/i.exec(res.headers.get('Content-Range') || '');
-      if (!cr || Number(cr[1]) !== before || Number(cr[2]) !== end) {
+      if (!cr || Number(cr[1]) !== from || Number(cr[2]) !== unit.end) {
         try { await res.body.cancel(); } catch (_) {}
         throw new Error('服务器返回的分段范围不匹配');
       }
       reader = res.body.getReader();
-      run.reader = reader;
+      unit.reader = reader;
       while (true) {
         const result = await reader.read();
         if (run.canceled || run.paused || run.failed) {
           try { controller.abort(); } catch (_) {}
-          return;
+          break;
         }
         if (result.done) break;
         const value = result.value;
         if (!value || !value.byteLength) continue;
-        if (task.loaded + value.byteLength > expectedEnd) throw new Error('服务器返回的数据超出请求范围');
-        await run.writable.write(value);
-        noteFsaProgress(task, task.loaded + value.byteLength);
+        if (unit.received + value.byteLength > unit.length) throw new Error('服务器返回的数据超出请求范围');
+        await run.writable.write({ type: 'write', position: unit.start + unit.received, data: value });
+        unit.received += value.byteLength;
+        run.loaded += value.byteLength;
+        noteFsaProgress(task, run.loaded);
       }
-      if (task.loaded < expectedEnd) {
-        throw new Error('下载分段提前结束（还差 ' + (expectedEnd - task.loaded) + ' 字节）');
+      if (run.canceled || run.paused || run.failed) continue;
+      if (unit.received < unit.length) {
+        throw new Error('下载分段提前结束（还差 ' + (unit.length - unit.received) + ' 字节）');
       }
-      attempts = 0;
+      unit.done = true;
+      return;
     } catch (err) {
-      if (run.canceled || run.paused) return;
-      if (task.loaded > before) attempts = 0;
+      if (unit.stopRequested) continue;
+      if (run.canceled || run.failed) return;
+      if (run.paused) continue;
+      if (unit.received > before) attempts = 0;
       attempts++;
       if (err && err.fatal) throw err;
       if (attempts > FSA_MAX_RETRIES) {
@@ -2102,8 +2147,8 @@ async function fsaTransferChunk(task, run) {
       }
       await fsaSleep(run, Math.min(3000, FSA_RETRY_BASE_MS * Math.pow(2, attempts - 1)));
     } finally {
-      run.controller = null;
-      run.reader = null;
+      unit.controller = null;
+      unit.reader = null;
       if (reader) {
         try { reader.cancel().catch(function() {}); } catch (_) {}
       } else if (responseBody) {
@@ -2111,6 +2156,125 @@ async function fsaTransferChunk(task, run) {
       }
     }
   }
+}
+
+async function fsaWorkerLoop(task, run) {
+  while (!run.canceled && !run.failed) {
+    if (run.paused) { await waitFsaRun(run); continue; }
+    let unit = null;
+    for (let i = 0; i < run.units.length; i++) {
+      const candidate = run.units[i];
+      if (!candidate.done && !candidate.claimed) { unit = candidate; break; }
+    }
+    if (!unit) return;
+    unit.claimed = true;
+    try {
+      await fsaFetchUnit(task, run, unit);
+    } catch (err) {
+      unit.claimed = false;
+      if (run.canceled || run.failed) return;
+      failFsaRun(task, run, err);
+      return;
+    }
+    unit.claimed = false;
+  }
+}
+
+function failFsaRun(task, run, err) {
+  if (run.failed || run.canceled) return;
+  run.failed = true;
+  abortFsaActive(run);
+  wakeFsaWaiters(run);
+  task.status = 'error';
+  task.error = (err && err.message) || '下载失败';
+  task.speed = 0;
+  task.updatedAt = Date.now();
+  saveTransferHistory();
+  refreshTransferUI();
+  showSnackbar('下载失败：' + task.error, '重试', function() { retryDownloadTask(task); });
+}
+
+function fsaLaunchWorkers(task, run) {
+  if (run.busy || run.canceled) return;
+  run.busy = true;
+  const pass = ++run.pass;
+  for (let i = 0; i < run.units.length; i++) {
+    if (!run.units[i].done) run.units[i].claimed = false;
+  }
+  const count = Math.min(FSA_CONCURRENCY, Math.max(1, run.units.length));
+  Promise.all(Array.from({ length: count }, function() {
+    return fsaWorkerLoop(task, run);
+  })).then(function() {
+    if (run.pass !== pass) return;
+    run.busy = false;
+    return fsaFinishPass(task, run);
+  }, function() {
+    if (run.pass !== pass) return;
+    run.busy = false;
+    return fsaFinishPass(task, run);
+  });
+}
+
+async function fsaFinishPass(task, run) {
+  const owns = task._activeRun === run && fsaDownloadRuns.get(task.id) === run;
+  if (run.canceled) {
+    try { if (run.writable) await run.writable.abort(); } catch (_) {}
+    run.writable = null;
+    if (!owns) return;
+    fsaDownloadRuns.delete(task.id);
+    task._activeRun = null;
+    task.status = 'canceled';
+    task.speed = 0;
+    task.updatedAt = Date.now();
+    saveTransferHistory();
+    refreshTransferUI();
+    return;
+  }
+  if (!owns) return;
+  if (run.failed) return;
+  if (run.units.some(function(unit) { return !unit.done; })) {
+    // A retry re-armed this run while the failed pass was still unwinding: continue it.
+    fsaLaunchWorkers(task, run);
+    return;
+  }
+  try {
+    await run.writable.close();
+  } catch (err) {
+    run.writable = null;
+    run.failed = true;
+    task.status = 'error';
+    task.error = '保存文件失败：' + ((err && err.message) || '写入未完成');
+    task.speed = 0;
+    task.updatedAt = Date.now();
+    saveTransferHistory();
+    refreshTransferUI();
+    showSnackbar('保存文件失败：' + task.error, '重试', function() { retryDownloadTask(task); });
+    return;
+  }
+  run.writable = null;
+  if (run.canceled || !owns) {
+    if (run.canceled && owns) {
+      fsaDownloadRuns.delete(task.id);
+      task._activeRun = null;
+      task.status = 'canceled';
+      task.speed = 0;
+      task.updatedAt = Date.now();
+      saveTransferHistory();
+      refreshTransferUI();
+    }
+    return;
+  }
+  fsaDownloadRuns.delete(task.id);
+  task._activeRun = null;
+  task.status = 'done';
+  task.loaded = task.size;
+  task.speed = 0;
+  task.error = '';
+  task.updatedAt = Date.now();
+  task._lastPersistAt = 0;
+  saveTransferHistory();
+  refreshTransferUI();
+  showSnackbar('下载完成，文件已保存到所选位置', '传输中心', openTransferPanel);
 }
 
 async function fsaRunLoop(task, run) {
@@ -2131,12 +2295,10 @@ async function fsaRunLoop(task, run) {
     refreshTransferUI();
     return;
   }
-  while (true) {
-    if (!owns()) return;
-    if (run.canceled) {
+  if (run.canceled || !owns()) {
+    if (owns()) {
       try { if (run.writable) await run.writable.abort(); } catch (_) {}
       run.writable = null;
-      if (!owns()) return;
       fsaDownloadRuns.delete(task.id);
       task._activeRun = null;
       task.status = 'canceled';
@@ -2144,90 +2306,44 @@ async function fsaRunLoop(task, run) {
       task.updatedAt = Date.now();
       saveTransferHistory();
       refreshTransferUI();
-      return;
     }
-    if (run.paused || run.failed) {
-      await waitFsaRun(run);
-      continue;
-    }
-    if (task.loaded >= task.size) {
-      try {
-        await run.writable.close();
-      } catch (err) {
-        if (!owns()) return;
-        run.failed = true;
-        task.status = 'error';
-        task.error = '保存文件失败：' + ((err && err.message) || '写入未完成');
-        task.speed = 0;
-        task.updatedAt = Date.now();
-        saveTransferHistory();
-        refreshTransferUI();
-        showSnackbar('保存文件失败：' + task.error, '重试', function() { retryDownloadTask(task); });
-        continue;
-      }
-      if (!owns()) return;
-      if (run.canceled) {
-        run.writable = null;
-        fsaDownloadRuns.delete(task.id);
-        task._activeRun = null;
-        task.status = 'canceled';
-        task.speed = 0;
-        task.updatedAt = Date.now();
-        saveTransferHistory();
-        refreshTransferUI();
-        return;
-      }
-      run.writable = null;
-      fsaDownloadRuns.delete(task.id);
-      task._activeRun = null;
-      task.status = 'done';
-      task.loaded = task.size;
-      task.speed = 0;
-      task.error = '';
-      task.updatedAt = Date.now();
-      task._lastPersistAt = 0;
-      saveTransferHistory();
-      refreshTransferUI();
-      showSnackbar('下载完成，文件已保存到所选位置', '传输中心', openTransferPanel);
-      return;
-    }
-    try {
-      await fsaTransferChunk(task, run);
-    } catch (err) {
-      if (!owns()) return;
-      if (run.canceled || run.paused) continue;
-      run.failed = true;
-      task.status = 'error';
-      task.error = (err && err.message) || '下载失败';
-      task.speed = 0;
-      task.updatedAt = Date.now();
-      saveTransferHistory();
-      refreshTransferUI();
-      showSnackbar('下载失败：' + task.error, '重试', function() { retryDownloadTask(task); });
-    }
+    return;
   }
+  fsaLaunchWorkers(task, run);
 }
 
 function startFsaDownload(task, handle, size) {
   if (task.status === 'canceled') return;
   disposeFsaRun(task.id);
+  const total = Number(size) || 0;
+  if (!(total > 0)) {
+    task.status = 'error';
+    task.error = '无法获取文件大小';
+    task.speed = 0;
+    task.updatedAt = Date.now();
+    saveTransferHistory();
+    refreshTransferUI();
+    return;
+  }
   const run = {
     taskId: task.id,
     paused: false,
     failed: false,
     canceled: false,
-    wake: null,
-    controller: null,
-    reader: null,
+    waiters: [],
     writable: null,
-    handle: handle
+    handle: handle,
+    units: fsaBuildUnits(total),
+    loaded: 0,
+    busy: false,
+    pass: 0
   };
   fsaDownloadRuns.set(task.id, run);
   task._activeRun = run;
   task.mode = 'fsa';
   task.viaSw = false;
   task.runId = '';
-  task.size = Number(size) || task.size || 0;
+  task.size = total;
   task.loaded = 0;
   task.speed = 0;
   task.error = '';
@@ -2255,7 +2371,7 @@ function pauseDownloadTask(task) {
       return;
     }
     run.paused = true;
-    try { if (run.controller) run.controller.abort(); } catch (_) {}
+    abortFsaActive(run);
     task.status = 'paused';
     task.speed = 0;
     task.updatedAt = Date.now();
@@ -2295,7 +2411,7 @@ function resumeDownloadTask(task) {
     task.updatedAt = Date.now();
     saveTransferHistory();
     refreshTransferUI();
-    wakeFsaRun(run);
+    wakeFsaWaiters(run);
     return;
   }
   if (!task.viaSw) {
@@ -2541,7 +2657,7 @@ function retryDownloadTask(task) {
   if (task.mode === 'fsa') {
     const run = fsaDownloadRuns.get(task.id);
     if (run && run === task._activeRun && run.writable && !run.canceled) {
-      // Keep the bytes already written: resume this run from task.loaded.
+      // Keep the bytes already written: resume the unfinished units from their offsets.
       run.failed = false;
       run.paused = false;
       task.status = 'running';
@@ -2551,7 +2667,16 @@ function retryDownloadTask(task) {
       task.updatedAt = Date.now();
       saveTransferHistory();
       refreshTransferUI();
-      wakeFsaRun(run);
+      wakeFsaWaiters(run);
+      if (run.busy) {
+        setTimeout(function() {
+          if (fsaDownloadRuns.get(task.id) === run && !run.busy && !run.failed && !run.canceled) {
+            fsaLaunchWorkers(task, run);
+          }
+        }, 80);
+      } else {
+        fsaLaunchWorkers(task, run);
+      }
       return;
     }
     disposeFsaRun(task.id);
@@ -5150,8 +5275,8 @@ async function clearDriveBackground() {
 function logout() { fetch('/api/logout', { method: 'POST', headers: CSRF_HEADER }).then(() => location.href = '/login'); }
 
 // ── Version Check ──
-const CURRENT_VERSION = '1.3.3';
-const CURRENT_VERSION_CODE = 133;
+const CURRENT_VERSION = '1.3.4';
+const CURRENT_VERSION_CODE = 134;
 const VERSION_CHECK_INTERVAL = 30 * 60 * 1000; // 30 minutes between auto checks
 
 async function checkVersionUpdate(force = false) {

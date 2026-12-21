@@ -509,7 +509,7 @@ function ifRangeAllowsRange(request, etag) { /* If-Range 不匹配则忽略 Rang
 前端大文件下载（v1.3.3 重写）：
 
 - 小文件（< 64 MiB）直接 `<a download>` 指向 `/api/download`，浏览器原生下载。
-- 大文件（>= 64 MiB）优先走页面内分段保存（File System Access API）：`showSaveFilePicker()` 选择保存位置后，由页面按 16 MiB Range 分块请求 `/api/download` 并写入 `FileSystemWritableFileStream`，传输中心显示进度/速度并支持暂停 / 继续 / 取消 / 重试；不依赖 Service Worker，因此不受 Chrome 5 分钟 SW 存活上限影响，每个 Worker 调用只读取 1~2 个分片，不会触达 Workers 免费版 50 子请求上限。
+- 大文件（>= 64 MiB）优先走页面内分段保存（File System Access API）：`showSaveFilePicker()` 选择保存位置后，由页面按 8 MiB 单元、最多 4 个连接并行发 Range 请求 `/api/download`，并用 `writable.write({ type: 'write', position, data })` 写到 `FileSystemWritableFileStream` 的精确偏移；传输中心显示进度/速度并支持暂停 / 继续 / 取消 / 重试；不依赖 Service Worker，因此不受 Chrome 5 分钟 SW 存活上限影响，每个 Worker 调用只读取 1 个分片，不会触达 Workers 免费版 50 子请求上限。
 - 浏览器不支持 `showSaveFilePicker` 时回退到下载加速 Service Worker（`/sw.js`）：隐藏 iframe 导航到 `/__r2dl?u=<目标下载地址>`，SW 返回 `Content-Disposition: attachment` 的流式响应，由浏览器接管下载；SW 每次发起 32 MiB 的 Range 子请求，失败自动重试 4 次。
 - 不能使用 `<a download>` 指向 `/__r2dl`：Chromium 会绕过 Service Worker 直接请求网络，导致 404。必须用 iframe 导航触发 SW 拦截，且 iframe 需保留到任务结束，提前移除会中断下载。
 - 直连整文件下载在有外部节点的分布式场景下最多只能取约 50 个分片（约 1.6GB），因此大文件直连前会通过响应头 `X-R2-Parts` 判断分片数，超过 40 时直接提示使用支持分段保存的浏览器，避免下载到一半失败。
@@ -912,7 +912,7 @@ Content-Type: application/json
 
 - 大文件（>= 64 MiB）在支持 File System Access API 的 Chrome / Edge 桌面版上改用**页面内分段保存**（`startFsaDownload` / `fsaRunLoop` / `fsaTransferChunk`）：
   - `showSaveFilePicker({ suggestedName })` 在点击的用户激活期内立即调用（文件大小已知时先选保存位置再发 HEAD；大小未知时 HEAD 后若激活仍有效也走此路径）。
-  - 每块 16 MiB：`GET /api/download` 带 `Range: bytes=<loaded>-<end>`，校验 `206`、`Content-Range` 精确匹配；读到的字节 `await writable.write(chunk)` 并累加 `loaded`。
+  - 每块 16 MiB：`GET /api/download` 带 `Range: bytes=<loaded>-<end>`，校验 `206`、`Content-Range` 精确匹配；读到的字节 `await writable.write(chunk)` 并累加 `loaded`。（v1.3.4 起改为 8 MiB 单元 × 最多 4 并发，见 §18.7。）
   - 任意分段失败（网络、5xx、提前结束、范围不符）自动重试最多 5 次（指数退避 300ms~3s），重试只请求 `task.loaded` 之后的剩余字节，不重复不丢失；4xx（401/403/404/410/416 等）立即失败。
   - 暂停：`run.paused = true` 并 `AbortController.abort()` 当前请求，已完成字节已在磁盘，进度冻结；继续时从 `task.loaded` 重新请求剩余范围。取消/移除：`disposeFsaRun` 唤醒循环并通过 `writable.abort()` 丢弃临时写入。重试：错误时保留打开的 writable 与断点，点击重试直接从 `task.loaded` 继续。
   - 每个 Worker 调用只处理 16 MiB（通常 1~2 个 manifest 分片），不触发 50 子请求上限，也不会消耗超过 10ms CPU；整个过程不经过 Service Worker，完全避开 5 分钟 SW 存活限制。
@@ -927,3 +927,27 @@ Content-Type: application/json
 - 重试后完整落盘：100675641 字节、SHA-256 与源一致，最大 Range 16,777,216 字节；
 - 选择保存位置时取消 → 任务标记已取消，无报错；
 - 页面零错误；旧回归（67MiB SW 端到端、260MiB SW 暂停/取消/重试、300MiB 跨节点、截断检测）全部通过。
+
+
+### 18.7 大文件下载只有几十 KB/s：原因排查与多连接并行（v1.3.4）
+
+代码里没有任何人为限速或 sleep。逐跳看带宽：浏览器 ↔ Cloudflare 边缘（Worker）↔ 主控 R2 / 外部存储节点。任一跳是瓶颈，整个下载就只有该跳的速度；分段保存只是按顺序搬运字节，不会放大也不会缩小带宽。
+
+常见原因（按可能性排序）：
+
+1. **`*.workers.dev` 域名在本地网络被限速/高丢包**。这是数 GB 文件下载卡在几十 KB/s 最常见的场景：单 TCP 连接在丢包或 QoS 下吞吐上不去，且速度随时间段波动。判断：同网络下上传速度/切手机热点/代理对比是否同量级，或浏览器 DevTools Network 中单个 `/api/download` 请求的 Timing 显示 Content Download 阶段极慢。
+2. **分布式文件落在慢的外部存储节点**。>= 512 KiB 的文件会按 32 MiB 分片分散到主控 R2 和配置的存储节点；下载时主控 Worker 逐片代理。若某分片在慢节点（海外 VPS、低带宽隧道、线路抖动），对应区段明显变慢。判断：只存主控 R2 的普通文件（未配置节点或单文件对象）速度是否正常；存储节点页面逐个节点测速。
+3. **单连接串行拉取的固有开销**：v1.3.3 的 FSA 路径一次只发一个 16 MiB Range 请求，单流被限速时没有任何并行度可利用，且每次请求都有 Worker 冷启动 + manifest 读取 + 节点 RTT。
+
+不是原因的因素：Workers 免费版 10ms CPU / 50 个子请求、Service Worker 5 分钟存活上限只会造成失败或截断，不会限速；浏览器/磁盘写入不是瓶颈；`FixedLengthStream` 原生桥接也不限速。
+
+v1.3.4 改动（页面内分块保存引擎重写）：
+
+- `FSA_UNIT_BYTES = 8 MiB`、`FSA_CONCURRENCY = 4`：整文件切成 8 MiB 单元，`fsaLaunchWorkers` 起最多 4 个 `fsaWorkerLoop`，每个 worker 取下一个未认领单元执行 `fsaFetchUnit`。
+- 写入改用 `writable.write({ type: 'write', position: unit.start + unit.received, data: value })`，单元可乱序完成、按绝对偏移落盘；`unit.received` 是每单元的续传游标，`run.loaded` 只在写入成功后累加，进度/速度口径不变。
+- 暂停：`abortFsaActive` 给每个活动单元的 controller 打 `stopRequested` 并 abort，字节不丢；继续时各单元从未写完的 `unit.start + unit.received` 续传。
+- 单元失败自动重试最多 5 次（指数退避，只重取该单元剩余字节；4xx 立即失败）；全部重试耗尽时 `failFsaRun` 标记 `run.failed`、abort 其余单元并保留打开的 writable，点击重试复用断点重新起 worker（`run.busy` 防重入，末段 `fsaFinishPass` 发现仍有未完成单元会重新 launch，避免提前 `close()` 产生截断文件）。
+- 取消 / 移除：`disposeFsaRun` → abort 全部单元 → `fsaFinishPass` 中 `writable.abort()` 丢弃临时写入。
+- 每个 8 MiB 请求只对应 1 个 32 MiB manifest 分片，仍是每次 Worker 调用 1 个外部子请求，免费版限制依旧安全。
+
+验证（`probe-fsa-download.mjs`，96MiB、8MiB 分片、4 线程模拟延迟 + 注入 500 + 末单元刻意挂起）：暂停后进度冻结（32MiB 不变）、继续恢复、注入 500 自动重试成功、取消后 writer aborted、重试后 100,675,641 字节 SHA-256 一致且写入字节总数 == 文件大小（无重叠无缺口）、最大 Range 8,388,608 字节、picker 取消为已取消、pageErrors 为空；回归 e2e（67MiB SW 路径）、300MB 跨节点、截断检测全部通过。
