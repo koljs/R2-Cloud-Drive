@@ -1,7 +1,7 @@
 {
-  "version": "1.2.2",
-  "versionCode": 122,
-  "releaseDate": "2026-12-03",
-  "releaseNotes": "修复分享管理渲染错误（前端缺失 formatDate）与多选/文件夹下载问题。",
+  "version": "1.3.0",
+  "versionCode": 130,
+  "releaseDate": "2026-12-21",
+  "releaseNotes": "新增全局传输中心（上传/下载任务列表、过滤、历史持久化）；所有下载交给浏览器原生下载管理器，>=64 MiB 大文件经同源 Service Worker 按 64 MiB Range 分段加速；上传队列支持并发控制、暂停/继续/取消/重试与断点保留；新增目录搜索与全局拖拽上传。",
   "downloadUrl": "https://github.com/koljs/R2-Cloud-Drive"
 }

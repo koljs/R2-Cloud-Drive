@@ -245,6 +245,7 @@ export default {
 | `/login` | GET | 否 | 登录页 |
 | `/api/login` | POST | 否 | 校验 `ACCESS_PASSWORD`，写 cookie |
 | `/api/logout` | POST | 否 | 清理 cookie |
+| `/sw.js` | GET/HEAD | 否 | 下载加速 Service Worker 源码（`serviceWorkerSource()`），仅拦截同源 `/__r2dl` |
 | `/shared` | GET | 否 | 公开共享目录 UI |
 | `/api/shared-list` | GET | 否 | 公开共享目录列表 |
 | `/api/download?path=shared/...` | GET/HEAD | 否 | 公开下载 shared 下文件 |
@@ -307,7 +308,7 @@ async function verifyToken(token, secret) {
 
 ## 7. 上传流程
 
-前端入口是 `uploadFiles -> uploadSingleFile`。关键阈值：
+前端入口是 `uploadFiles -> pumpUploadQueue -> runUploadTask`（v1.3.0 上传队列，最大 2 并发；支持暂停/继续/取消/重试，任务状态持久化到 `localStorage`）。关键阈值：
 
 ```js
 const DIRECT_UPLOAD_LIMIT = 512 * 1024;
@@ -320,7 +321,7 @@ const MULTIPART_MAX_PARTS = 10000;
 
 - 小文件：`/api/upload` 直接写主 R2。
 - 较大文件：前端优先走 `/api/distributed/init` 分布式分片。
-- 如果分布式失败，代码里可能回退到 R2 multipart，具体看 `uploadSingleFile`、`uploadDistributed`、`uploadMultipart`。
+- 如果分布式失败，`runUploadTask` 会回退到 R2 multipart，具体看 `runUploadTask`、`uploadDistributedTask`、`uploadMultipartTask`。
 
 ### 7.1 普通上传
 
@@ -486,16 +487,30 @@ function r2RangeOptions(range) {
 
 分布式文件下载：
 
-- `manifestResponse` 根据总大小解析 Range。
-- `streamManifestFile`/`concatManifestPartStreams` 按 manifest parts 顺序拉取。
-- 主控 R2 part 用 `R2.get`。
-- 外部节点 part 用 `/api/node/part?key=...`，带 `Authorization: Bearer <token>`。
-- 内部读取片段默认 32 MiB，输出 chunk 256 KiB。
+- `manifestResponse` 根据总大小解析 Range，并校验 `If-Range`（v1.3.0）。
+- `openManifestSegmentStream` / `concatManifestPartStreams` 逐段直接流式读取并逐块输出，不再整段缓存（v1.3.0）。
+- 主控 R2 part 用 `openR2PartStream`（`R2.get` + range）读取。
+- 外部节点 part 用 `openNodePartStream` 请求 `/api/node/part?key=...`，带 `Authorization: Bearer <token>`。
+- 内部读取片段默认 32 MiB（`DOWNLOAD_RANGE_SIZE_MB`），输出 chunk 256 KiB；流支持取消时中止上游请求。
 
-前端大文件下载：
+统一下载响应头（v1.3.0）：
 
-- 文件大小 >= 512 MiB 且浏览器支持 `showSaveFilePicker` 时，使用分段 Range 下载到本地文件。
-- 每个前端 Range 请求大小为 512 MiB。
+```js
+function contentDispositionAttachment(filename) { /* attachment; filename="ascii"; filename*=UTF-8''... */ }
+function normalizeEtag(value) { /* 去掉 W/ 前缀后比较 */ }
+function ifRangeAllowsRange(request, etag) { /* If-Range 不匹配则忽略 Range，返回完整 200 */ }
+```
+
+- 所有下载响应统一带 `Accept-Ranges: bytes`、`Content-Length`、`Content-Disposition: attachment`、`X-Content-Type-Options: nosniff`，有 ETag 时一并返回。
+- 文件夹 ZIP 下载的 `HEAD` 返回附件头但不生成 ZIP 流（`zipDownloadHeadResponse`）。
+
+前端大文件下载（v1.3.0 重写）：
+
+- 不再使用 `showSaveFilePicker` / `downloadInRanges` 页面内分段保存，所有下载都交给浏览器原生下载管理器，浏览器下载面板里能看到任务与进度。
+- 小文件（< 64 MiB）直接 `<a download>` 指向 `/api/download`，浏览器原生下载。
+- 大文件（>= 64 MiB）先注册同源 Service Worker（`/sw.js`），再把隐藏 iframe 导航到 `/__r2dl?u=<目标下载地址>`；SW 返回 `Content-Disposition: attachment` 的流式响应，由浏览器接管下载。
+- SW 每次对外只发起一个 64 MiB 的 Range 子请求（`CHUNK_SIZE = 64 * 1024 * 1024`），把大文件拆成多次 Worker 调用，规避 Workers 免费版单次请求子请求数限制。
+- 不能使用 `<a download>` 指向 `/__r2dl`：Chromium 会绕过 Service Worker 直接请求网络，导致 404。必须用 iframe 导航触发 SW 拦截，且 iframe 需保留到任务结束，提前移除会中断下载。
 
 ## 9. 存储节点模式
 
@@ -551,8 +566,10 @@ function isNodeRequestAuthorized(request, env) {
 | `setView` | 网格/列表视图切换 |
 | `openPreview` / `loadPreview` | 图片/视频/音频/PDF/文本预览 |
 | `copySelected` / `cutSelected` / `pasteFiles` | 剪贴板操作 |
-| `uploadFiles` / `uploadSingleFile` | 上传调度 |
-| `downloadInRanges` | 大文件分段下载 |
+| `uploadFiles` / `pumpUploadQueue` / `runUploadTask` | 上传队列（v1.3.0）：入队、最大 2 并发、调度直传/分布式/multipart |
+| `renderTransferPanel` / `openTransferPanel` / `refreshTransferUI` | 全局传输中心抽屉（上传/下载任务列表、过滤、历史持久化） |
+| `startDownload` / `prepareAndHandDownload` / `triggerNativeBrowserDownload` | 下载交给浏览器原生下载管理器；大文件经 SW iframe 加速通道 |
+| `describeDownloadError` | 把 401/403/404/410/416/5xx 翻译成可读错误 |
 | `loadStorageNodes` / `saveStorageNode` | 节点管理弹窗 |
 | `viewNodeR2Files` / `loadNodeR2Files` / `renderNodeR2Files` | R2 文件浏览（v1.1.6），在存储节点弹窗内分页查看各节点 R2 对象 |
 | `updateStorageInfo` | 容量显示 |
@@ -596,13 +613,14 @@ function isNodeRequestAuthorized(request, env) {
 
 想改上传：
 
-- 前端：`uploadSingleFile`、`uploadDirect`、`uploadMultipart`、`uploadDistributed`
+- 前端：`uploadFiles`、`pumpUploadQueue`、`runUploadTask`、`uploadDirectTask`、`uploadMultipartTask`、`uploadDistributedTask`
 - 后端：`/api/upload`、`/api/multipart/*`、`/api/distributed/*`
 
 想改下载：
 
-- 前端：`startDownload`、`downloadInRanges`
-- 后端：`storedVirtualFileResponse`、`storedFileResponse`、`manifestResponse`、`streamManifestFile`
+- 前端：`startDownload`、`prepareAndHandDownload`、`triggerNativeBrowserDownload`、`registerDownloadServiceWorker`
+- Service Worker：`r2DriveDownloadWorker`（`/sw.js`、`/__r2dl`）
+- 后端：`storedVirtualFileResponse`、`storedFileResponse`、`manifestResponse`、`streamManifestFile`、`openManifestSegmentStream`、`contentDispositionAttachment`
 
 想改节点：
 
@@ -822,4 +840,31 @@ Content-Type: application/json
 
 {"sessionId":"..."}
 ```
+
+## 18. v1.3.0 传输中心、原生下载与 Service Worker 加速
+
+### 18.1 全局传输中心
+
+- 入口：顶部栏传输图标（`#transferTrigger`）、侧边栏「传输任务」、完成提示的「传输中心」按钮。
+- 抽屉：`#transferDrawer`，包含过滤标签（全部 / 上传 / 下载）、清空已结束、任务列表 `#transferList`。
+- 状态：`transferTasks`（内存列表）+ `localStorage['r2drive_transfer_tasks_v1']`（持久化，最多 `MAX_TRANSFER_HISTORY = 60` 条）。
+- 上传任务由 `uploadFiles -> pumpUploadQueue` 调度，最大并发 `MAX_CONCURRENT_UPLOADS = 2`；`uploadRuntime` 保存 XHR/断点状态（multipart `uploadId` + 已完成 parts，distributed `sessionId` + `doneDistParts`）。
+- 上传任务操作：暂停（abort XHR 并保留断点）、继续、取消、重试、移除；完成后自动调用 `refreshDirectoryView()` 刷新当前目录。
+- 下载任务记录：`type: 'download'`，`status` 为 `preparing` / `handed` / `error`，`viaSw` 标记是否走加速通道；操作支持重新下载、移除、重试。
+
+### 18.2 浏览器原生下载接管
+
+- 所有下载（小文件、大文件、文件夹 ZIP）都交给浏览器原生下载管理器，不再在页面内用 `showSaveFilePicker` 写文件。
+- `prepareAndHandDownload(task)`：先 `HEAD` 目标地址检查状态和大小，再决定触发方式：
+  - 小文件（`< SW_DOWNLOAD_THRESHOLD = 64 MiB`）：`<a download>` 直接指向 `/api/download`。
+  - 大文件：隐藏 `<iframe>` 导航到 `/__r2dl?u=<encodeURIComponent(target)>`。
+- `describeDownloadError(status)` 把 HTTP 状态码翻译为可读提示。
+
+### 18.3 下载加速 Service Worker
+
+- `/sw.js` 由 `serviceWorkerSource()` 返回，内容为 `r2DriveDownloadWorker.toString()`，带 `Service-Worker-Allowed: /`、`no-cache`。
+- 只拦截同源且 `pathname === '/__r2dl'` 的 GET/HEAD 请求；`u` 参数只允许同源 `/api/download` 与 `/api/share-download`（`ALLOWED_TARGETS`）。
+- 处理流程：`HEAD` 目标获取 `Content-Length` / `Accept-Ranges` / `ETag` / `Content-Disposition`；解析请求的 `Range` / `If-Range`；返回带 `Content-Disposition: attachment` 的 `ReadableStream`。
+- 流式读取：每次只发起一个 `CHUNK_SIZE = 64 MiB` 的 Range 子请求，逐块 `controller.enqueue`，结束后关闭 reader / abort 上游；取消时中止上游请求。
+- 关键约束：**必须用 iframe 导航触发**。Chromium 对 `<a download>` 请求不经过 Service Worker，会直接打到 Worker 返回 404；且 iframe 需保留在 DOM 中（`swDownloadFrames` 以任务 id 索引），提前移除会中断下载。重试同一任务时先释放旧 iframe，再创建新的。
 

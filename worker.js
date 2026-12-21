@@ -108,6 +108,13 @@ function formatDate(date) {
   });
 }
 
+// RFC 6266 / 5987 attachment header with an ASCII fallback for older browsers and clients.
+function contentDispositionAttachment(filename = 'download') {
+  const safe = String(filename || 'download').replace(/[\r\n]/g, ' ').trim() || 'download';
+  const ascii = safe.replace(/[^\x20-\x7E]/g, '_').replace(/["\\]/g, '_').slice(0, 150) || 'download';
+  return `attachment; filename="${ascii}"; filename*=UTF-8''${encodeURIComponent(safe)}`;
+}
+
 function escapeAttr(value = '') {
   return String(value)
     .replace(/&/g, '&amp;')
@@ -145,8 +152,10 @@ function renderHTML(content, title = 'R2 云盘') {
 <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
 <title>${title}</title>
 <link href="https://cdn.jsdelivr.net/npm/material-icons@1.13.12/iconfont/round.css" rel="stylesheet">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%23F29900'/%3E%3Cpath d='M20 44h26a9 9 0 0 0 1.6-17.9A13 13 0 0 0 22 23a10.5 10.5 0 0 0-2 21z' fill='%23fff'/%3E%3C/svg%3E">
 <style>
   *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+  [hidden] { display: none !important; }
 
     :root {
     --primary: #1A73E8;
@@ -567,6 +576,196 @@ function renderHTML(content, title = 'R2 云盘') {
     .share-form-grid { grid-template-columns: 1fr; }
     .share-link-row { flex-direction: column; align-items: stretch; }
   }
+
+  /* ── Transfer Center (全局传输中心) ── */
+  .transfer-trigger { position: relative; }
+  .transfer-badge, .sidebar-badge {
+    display: none; align-items: center; justify-content: center;
+    min-width: 18px; height: 18px; padding: 0 5px;
+    border-radius: 999px; background: var(--primary); color: #fff;
+    font-size: 10px; font-weight: 700; line-height: 1;
+    font-variant-numeric: tabular-nums;
+  }
+  .transfer-badge { position: absolute; top: 4px; right: 4px; box-shadow: 0 0 0 2px var(--surface); }
+  .transfer-badge.show, .sidebar-badge.show { display: inline-flex; }
+  .transfer-badge.active { animation: transferPulse 1.6s ease-in-out infinite; }
+  .sidebar-badge { margin-left: auto; background: var(--primary); color: #fff; }
+  @keyframes transferPulse { 0%,100% { transform: scale(1); } 50% { transform: scale(1.12); } }
+  .transfer-backdrop {
+    position: fixed; inset: 0; z-index: 185;
+    background: rgba(0,0,0,.32); opacity: 0; pointer-events: none;
+    transition: opacity .2s ease;
+  }
+  .transfer-backdrop.open { opacity: 1; pointer-events: auto; }
+  .transfer-drawer {
+    position: fixed; top: 0; right: 0; bottom: 0; z-index: 190;
+    width: min(440px, 100vw); background: var(--surface);
+    border-left: 1px solid var(--outline);
+    box-shadow: -8px 0 32px rgba(0,0,0,.18);
+    display: flex; flex-direction: column;
+    transform: translateX(102%); transition: transform .26s cubic-bezier(.4,0,.2,1);
+    visibility: hidden;
+  }
+  .transfer-drawer.open { transform: none; visibility: visible; }
+  body.theme-hollow .transfer-drawer { background: var(--glass-bg-strong); backdrop-filter: var(--glass-blur); -webkit-backdrop-filter: var(--glass-blur); border-left: 1px solid var(--glass-border); }
+  .transfer-header {
+    display: flex; align-items: flex-start; gap: 12px;
+    padding: 20px 20px 14px; border-bottom: 1px solid var(--outline);
+    flex-shrink: 0;
+  }
+  .transfer-heading { flex: 1; min-width: 0; }
+  .transfer-heading-title { display: flex; align-items: center; gap: 8px; font-family: var(--font-display); font-size: 19px; font-weight: 500; color: var(--on-surface); }
+  .transfer-heading-title .material-icons-round { font-size: 22px; color: var(--primary); }
+  .transfer-summary { margin-top: 4px; font-size: 12px; color: var(--on-surface-variant); line-height: 1.5; }
+  .transfer-tabs {
+    display: flex; align-items: center; gap: 6px;
+    padding: 10px 16px; border-bottom: 1px solid var(--outline); flex-shrink: 0;
+  }
+  .transfer-tab {
+    border: none; background: transparent; cursor: pointer;
+    padding: 6px 12px; border-radius: 999px;
+    font-family: var(--font-body); font-size: 13px; font-weight: 500;
+    color: var(--on-surface-variant); transition: background .15s, color .15s;
+    display: inline-flex; align-items: center; gap: 6px;
+  }
+  .transfer-tab:hover { background: rgba(60,64,67,.08); }
+  .transfer-tab.active { background: var(--primary-light); color: var(--primary-dark); }
+  .transfer-tab-count { font-size: 11px; opacity: .8; font-variant-numeric: tabular-nums; }
+  [data-theme="dark"] .transfer-tab:hover { background: rgba(232,234,237,.08); }
+  .transfer-clear {
+    margin-left: auto; border: none; background: transparent; cursor: pointer;
+    font-family: var(--font-body); font-size: 12px; color: var(--primary);
+    padding: 6px 8px; border-radius: var(--radius-s); white-space: nowrap;
+  }
+  .transfer-clear:hover { background: var(--primary-light); }
+  .transfer-clear:disabled { opacity: .4; cursor: default; background: transparent; }
+  .transfer-list {
+    flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain;
+    padding: 10px 12px 24px; display: flex; flex-direction: column; gap: 8px;
+  }
+  .transfer-empty {
+    display: flex; flex-direction: column; align-items: center; justify-content: center;
+    gap: 10px; padding: 64px 24px; color: var(--on-surface-variant); text-align: center;
+    font-size: 13px; line-height: 1.6;
+  }
+  .transfer-empty .material-icons-round { font-size: 52px; opacity: .32; color: var(--primary); }
+  .transfer-empty strong { font-size: 15px; font-weight: 500; color: var(--on-surface); }
+  .transfer-item {
+    display: flex; align-items: flex-start; gap: 10px;
+    padding: 12px; border: 1px solid var(--outline);
+    border-radius: 12px; background: var(--surface);
+  }
+  body.theme-hollow .transfer-item { background: var(--glass-bg); border-color: var(--glass-border); }
+  .transfer-item.status-error { border-color: rgba(217,48,37,.35); }
+  .transfer-item.status-done { border-color: rgba(30,142,62,.3); }
+  .transfer-type-icon {
+    width: 36px; height: 36px; border-radius: 10px; flex-shrink: 0;
+    display: flex; align-items: center; justify-content: center;
+    background: var(--primary-light); color: var(--primary);
+  }
+  .transfer-type-icon .material-icons-round { font-size: 20px; }
+  .transfer-item.type-download .transfer-type-icon { background: rgba(52,168,83,.14); color: #1E8E3E; }
+  [data-theme="dark"] .transfer-item.type-download .transfer-type-icon { color: #81C995; background: rgba(129,201,149,.14); }
+  .transfer-item.type-upload .transfer-type-icon { background: rgba(26,115,232,.12); color: var(--primary); }
+  .transfer-main { flex: 1; min-width: 0; }
+  .transfer-top { display: flex; align-items: center; gap: 8px; }
+  .transfer-name {
+    flex: 1; min-width: 0; font-size: 13px; font-weight: 500; color: var(--on-surface);
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  }
+  .transfer-status {
+    flex-shrink: 0; font-size: 11px; font-weight: 600; padding: 2px 7px; border-radius: 999px;
+    background: rgba(60,64,67,.08); color: var(--on-surface-variant);
+  }
+  .transfer-status.st-running, .transfer-status.st-preparing { background: var(--primary-light); color: var(--primary-dark); }
+  .transfer-status.st-done { background: rgba(30,142,62,.12); color: var(--success); }
+  .transfer-status.st-error { background: rgba(217,48,37,.12); color: var(--error); }
+  .transfer-status.st-paused { background: rgba(242,153,0,.16); color: #B06000; }
+  [data-theme="dark"] .transfer-status.st-paused { color: var(--warning); }
+  .transfer-status.st-handed { background: rgba(52,168,83,.14); color: var(--success); }
+  .transfer-sub {
+    margin-top: 4px; font-size: 12px; color: var(--on-surface-variant);
+    line-height: 1.5; overflow-wrap: anywhere;
+  }
+  .transfer-item.status-error .transfer-sub { color: var(--error); }
+  .transfer-progress {
+    height: 5px; margin-top: 8px; border-radius: 999px; background: var(--outline); overflow: hidden;
+  }
+  .transfer-progress-fill {
+    height: 100%; width: 0%; border-radius: inherit; background: var(--primary);
+    transition: width .15s linear, background .15s;
+  }
+  .transfer-item.status-done .transfer-progress-fill { background: var(--success); }
+  .transfer-item.status-error .transfer-progress-fill { background: var(--error); }
+  .transfer-item.status-paused .transfer-progress-fill { background: var(--warning); }
+  .transfer-actions { display: flex; align-items: center; gap: 2px; flex-shrink: 0; margin-top: -2px; }
+  .transfer-act {
+    width: 32px; height: 32px; border: none; background: transparent; border-radius: 50%;
+    display: inline-flex; align-items: center; justify-content: center; cursor: pointer;
+    color: var(--on-surface-variant); transition: background .15s, color .15s;
+  }
+  .transfer-act:hover { background: rgba(60,64,67,.08); color: var(--primary); }
+  .transfer-act[data-transfer-action="remove"]:hover, .transfer-act[data-transfer-action="cancel"]:hover { color: var(--error); background: rgba(217,48,37,.08); }
+  .transfer-act .material-icons-round { font-size: 18px; }
+  .transfer-error-msg { margin-top: 4px; font-size: 11px; color: var(--error); line-height: 1.45; overflow-wrap: anywhere; }
+  @media (max-width: 560px) {
+    .transfer-header { padding: 16px 16px 12px; }
+    .transfer-tabs { padding: 8px 12px; overflow-x: auto; }
+    .transfer-list { padding: 8px 8px 20px; }
+  }
+
+  /* ── Toolbar Search ── */
+  .toolbar-search {
+    display: flex; align-items: center; gap: 6px;
+    height: 40px; min-width: 200px; max-width: 320px; flex: 1 1 220px;
+    padding: 0 8px 0 12px; border: 1px solid var(--outline); border-radius: var(--radius-xl);
+    background: var(--surface); transition: border-color .15s, box-shadow .15s;
+  }
+  .toolbar-search:focus-within { border-color: var(--primary); box-shadow: 0 0 0 3px var(--primary-light); }
+  .toolbar-search > .material-icons-round { font-size: 18px; color: var(--on-surface-variant); flex-shrink: 0; }
+  .toolbar-search input {
+    flex: 1; min-width: 0; border: none; outline: none; background: transparent;
+    font-family: var(--font-body); font-size: 13px; color: var(--on-surface); height: 100%;
+  }
+  .toolbar-search input::placeholder { color: var(--on-surface-variant); }
+  .toolbar-search .icon-btn { width: 28px; height: 28px; flex-shrink: 0; }
+  .toolbar-search .icon-btn .material-icons-round { font-size: 16px; }
+  body.theme-hollow .toolbar-search { background: var(--glass-bg); border-color: var(--glass-border); }
+  .search-empty {
+    display: flex; flex-direction: column; align-items: center; gap: 8px;
+    padding: 56px 16px; color: var(--on-surface-variant); font-size: 13px; text-align: center;
+  }
+  .search-empty .material-icons-round { font-size: 44px; opacity: .35; }
+  @media (max-width: 720px) {
+    .toolbar-search { order: 3; max-width: none; flex-basis: 100%; }
+  }
+
+  /* ── Global Drag & Drop Overlay ── */
+  .drop-overlay {
+    position: fixed; inset: 0; z-index: 280;
+    display: flex; align-items: center; justify-content: center;
+    background: rgba(26,115,232,.12); backdrop-filter: blur(4px); -webkit-backdrop-filter: blur(4px);
+    opacity: 0; pointer-events: none; transition: opacity .15s ease;
+  }
+  .drop-overlay.open { opacity: 1; pointer-events: auto; }
+  .drop-overlay-card {
+    display: flex; flex-direction: column; align-items: center; gap: 10px;
+    padding: 40px 56px; border-radius: 24px; border: 2px dashed var(--primary);
+    background: var(--surface); box-shadow: var(--shadow-3); text-align: center;
+  }
+  .drop-overlay-card .material-icons-round { font-size: 56px; color: var(--primary); }
+  .drop-overlay-card strong { font-size: 18px; font-weight: 500; color: var(--on-surface); }
+  .drop-overlay-card span { font-size: 13px; color: var(--on-surface-variant); }
+
+  /* ── Upload Modal Tip ── */
+  .upload-tip {
+    display: flex; gap: 10px; align-items: flex-start;
+    padding: 12px 14px; border-radius: var(--radius-m);
+    background: var(--primary-light); color: var(--on-surface);
+    font-size: 12px; line-height: 1.6;
+  }
+  .upload-tip .material-icons-round { font-size: 18px; color: var(--primary); flex-shrink: 0; margin-top: 1px; }
+  .upload-tip strong { display: block; font-size: 13px; font-weight: 600; margin-bottom: 2px; }
 
   /* ── Upload Zone ── */
   .upload-zone {
@@ -1134,7 +1333,7 @@ ${content}
 
 <footer class="foot-bar">
   <span class="version-info" id="versionInfo" title="检查更新">
-    <span>v1.2.2</span>
+    <span>v1.3.0</span>
     <span class="version-badge" id="versionBadge">有新版本</span>
     <span class="version-tooltip" id="versionTooltip">
       <div class="version-tooltip-title">版本更新检查</div>
@@ -1259,11 +1458,12 @@ function showSnackbar(msg, action, actionCb) {
 }
 function hideSnackbar() { document.getElementById('snackbar').classList.remove('show'); }
 
-const RANGED_DOWNLOAD_THRESHOLD = 512 * 1024 * 1024;
-const RANGED_DOWNLOAD_CHUNK = 512 * 1024 * 1024;
-const RANGED_DOWNLOAD_RETRIES = 3;
-let activeDownloadId = 0;
-let downloadProgressTimer;
+const SW_DOWNLOAD_PATH = '/__r2dl';
+const SW_DOWNLOAD_THRESHOLD = 64 * 1024 * 1024;
+const TRANSFER_STORE_KEY = 'r2drive_transfer_tasks_v1';
+const MAX_TRANSFER_HISTORY = 60;
+const MAX_CONCURRENT_UPLOADS = 2;
+let downloadServiceWorkerPromise = null;
 
 function downloadUrl(path) {
   if (window.__shareId) {
@@ -1287,59 +1487,6 @@ function getFileSizeByName(name) {
   return 0;
 }
 
-function downloadProgressElements() {
-  const bar = document.getElementById('actionBar');
-  const panel = document.getElementById('downloadProgress');
-  if (!bar || !panel) return null;
-  return {
-    bar,
-    panel,
-    name: document.getElementById('downloadProgressName'),
-    stats: document.getElementById('downloadProgressStats'),
-    fill: document.getElementById('downloadProgressFill')
-  };
-}
-
-function showDownloadProgress(filename, size) {
-  clearTimeout(downloadProgressTimer);
-  const els = downloadProgressElements();
-  if (!els) return false;
-  els.bar.classList.add('has-download');
-  els.panel.classList.add('open');
-  els.panel.classList.remove('done', 'error');
-  if (els.name) els.name.textContent = filename;
-  if (els.stats) els.stats.textContent = '0% · 0 B / ' + formatSize(size) + ' · 0 B/s';
-  if (els.fill) els.fill.style.width = '0%';
-  return true;
-}
-
-function updateDownloadProgress(filename, downloaded, size, speed) {
-  const els = downloadProgressElements();
-  if (!els) return false;
-  const pct = size > 0 ? Math.min(100, downloaded / size * 100) : 0;
-  if (els.name) els.name.textContent = filename;
-  if (els.stats) {
-    els.stats.textContent = Math.floor(pct) + '% · ' + formatSize(downloaded) + ' / ' + formatSize(size) + ' · ' + formatSize(speed) + '/s';
-  }
-  if (els.fill) els.fill.style.width = pct.toFixed(2) + '%';
-  return true;
-}
-
-function finishDownloadProgress(filename, size, ok) {
-  const els = downloadProgressElements();
-  if (!els) return false;
-  els.panel.classList.toggle('done', ok);
-  els.panel.classList.toggle('error', !ok);
-  if (els.name) els.name.textContent = filename;
-  if (els.stats) els.stats.textContent = ok ? '100% · ' + formatSize(size) + ' · 完成' : '下载失败';
-  if (els.fill) els.fill.style.width = ok ? '100%' : els.fill.style.width;
-  downloadProgressTimer = setTimeout(() => {
-    els.panel.classList.remove('open', 'done', 'error');
-    els.bar.classList.remove('has-download');
-  }, ok ? 2400 : 6000);
-  return true;
-}
-
 function formatTransferStats(loaded, total, speed, done) {
   if (done) return '100% · ' + formatSize(total || loaded) + ' · 完成';
   const speedText = formatSize(speed) + '/s';
@@ -1350,8 +1497,8 @@ function formatTransferStats(loaded, total, speed, done) {
   return formatSize(loaded) + ' · ' + speedText;
 }
 
-function trackTransferSpeed() {
-  let lastBytes = 0;
+function trackTransferSpeed(initialLoaded) {
+  let lastBytes = Number(initialLoaded) || 0;
   let lastAt = performance.now();
   let speed = 0;
   return (loaded, force) => {
@@ -1367,80 +1514,586 @@ function trackTransferSpeed() {
   };
 }
 
-async function fetchDownloadRange(path, start, end) {
-  let lastError;
-  for (let attempt = 0; attempt < RANGED_DOWNLOAD_RETRIES; attempt++) {
-    try {
-      const res = await fetch(downloadUrl(path), {
-        headers: { 'Range': 'bytes=' + start + '-' + end }
-      });
-      if (res.status !== 206 || !res.body) throw new Error('range request failed: ' + res.status);
-      return res;
-    } catch (err) {
-      lastError = err;
-      if (attempt < RANGED_DOWNLOAD_RETRIES - 1) {
-        await new Promise(resolve => setTimeout(resolve, 500 * (attempt + 1)));
-      }
-    }
-  }
-  throw lastError;
+// ── Transfer Center state & persistence ──
+let transferTasks = [];
+let transferUiReady = false;
+let transferDrawerOpen = false;
+let transferFilter = 'all';
+let transferSeq = 0;
+const uploadQueue = [];
+const uploadRuntime = new Map();
+let activeUploadCount = 0;
+let uploadBatchStats = { done: 0, failed: 0 };
+let transferDrawerTimer = null;
+
+function nextTransferId(prefix) {
+  transferSeq++;
+  return prefix + '_' + Date.now().toString(36) + '_' + transferSeq + '_' + Math.random().toString(36).slice(2, 7);
 }
 
-async function downloadInRanges(path, size) {
-  const filename = path.split('/').pop() || 'download';
-  const downloadId = ++activeDownloadId;
-  let writable;
+function isActiveTransferStatus(status) {
+  return status === 'queued' || status === 'preparing' || status === 'running' || status === 'paused';
+}
+
+function findTransferTask(id) {
+  for (let i = 0; i < transferTasks.length; i++) {
+    if (transferTasks[i].id === id) return transferTasks[i];
+  }
+  return null;
+}
+
+function createTransferTask(fields) {
+  const now = Date.now();
+  const task = Object.assign({
+    id: nextTransferId(fields.type === 'upload' ? 'up' : 'dl'),
+    type: 'upload',
+    name: '',
+    path: '',
+    target: '',
+    size: 0,
+    loaded: 0,
+    speed: 0,
+    status: 'queued',
+    error: '',
+    viaSw: false,
+    createdAt: now,
+    updatedAt: now
+  }, fields || {});
+  transferTasks.unshift(task);
+  return task;
+}
+
+function saveTransferHistory() {
   try {
-    const handle = await window.showSaveFilePicker({ suggestedName: filename });
-    writable = await handle.createWritable();
-    showDownloadProgress(filename, size);
-    let downloaded = 0;
-    let lastSpeedBytes = 0;
-    let lastSpeedAt = performance.now();
-    let speed = 0;
-    while (downloaded < size) {
-      const start = downloaded;
-      const end = Math.min(size - 1, start + RANGED_DOWNLOAD_CHUNK - 1);
-      const expected = end - start + 1;
-      const res = await fetchDownloadRange(path, start, end);
-      const reader = res.body.getReader();
-      let received = 0;
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        received += value.byteLength;
-        downloaded += value.byteLength;
-        await writable.write(value);
-        const now = performance.now();
-        const elapsed = (now - lastSpeedAt) / 1000;
-        if (elapsed >= 0.4 || downloaded >= size) {
-          const instantSpeed = (downloaded - lastSpeedBytes) / Math.max(elapsed, 0.001);
-          speed = speed ? speed * 0.65 + instantSpeed * 0.35 : instantSpeed;
-          lastSpeedBytes = downloaded;
-          lastSpeedAt = now;
-          if (downloadId === activeDownloadId) updateDownloadProgress(filename, downloaded, size, speed);
-        }
-      }
-      if (received !== expected) throw new Error('range ended early');
+    const snapshot = transferTasks.slice(0, MAX_TRANSFER_HISTORY + 10).map(function(t) {
+      const active = isActiveTransferStatus(t.status);
+      return {
+        id: t.id,
+        type: t.type,
+        name: t.name,
+        path: t.path || '',
+        target: t.target || '',
+        size: Number(t.size || 0),
+        loaded: Number(t.loaded || 0),
+        status: active ? 'error' : t.status,
+        error: active ? '页面已关闭，任务已中断' : (t.error || ''),
+        viaSw: !!t.viaSw,
+        createdAt: t.createdAt,
+        updatedAt: t.updatedAt
+      };
+    });
+    const activeCount = transferTasks.filter(function(t) { return isActiveTransferStatus(t.status); }).length;
+    const trimmed = snapshot.slice(0, Math.max(MAX_TRANSFER_HISTORY, activeCount));
+    localStorage.setItem(TRANSFER_STORE_KEY, JSON.stringify(trimmed));
+  } catch (_) {}
+}
+
+function loadTransferHistory() {
+  try {
+    const raw = JSON.parse(localStorage.getItem(TRANSFER_STORE_KEY) || '[]');
+    if (!Array.isArray(raw)) return;
+    transferTasks = raw.filter(function(t) {
+      return t && typeof t.id === 'string' && (t.type === 'upload' || t.type === 'download') && typeof t.status === 'string';
+    }).slice(0, MAX_TRANSFER_HISTORY + 10).map(function(t) {
+      return {
+        id: t.id,
+        type: t.type,
+        name: String(t.name || ''),
+        path: String(t.path || ''),
+        target: String(t.target || ''),
+        size: Math.max(0, Number(t.size || 0)),
+        loaded: Math.max(0, Number(t.loaded || 0)),
+        speed: 0,
+        status: isActiveTransferStatus(t.status) ? 'error' : t.status,
+        error: isActiveTransferStatus(t.status) ? '页面已关闭，任务已中断' : String(t.error || ''),
+        viaSw: !!t.viaSw,
+        createdAt: Number(t.createdAt || Date.now()),
+        updatedAt: Number(t.updatedAt || Date.now())
+      };
+    });
+  } catch (_) {
+    transferTasks = [];
+  }
+}
+
+function transferStatusLabel(task) {
+  switch (task.status) {
+    case 'queued': return '等待中';
+    case 'preparing': return '准备中';
+    case 'running': return task.type === 'upload' ? '上传中' : '下载中';
+    case 'paused': return '已暂停';
+    case 'handed': return '浏览器下载';
+    case 'done': return '已完成';
+    case 'error': return '失败';
+    case 'canceled': return '已取消';
+    default: return task.status || '';
+  }
+}
+
+function transferSubtitle(task) {
+  if (task.status === 'handed') {
+    const bits = [];
+    if (task.size > 0) bits.push(formatSize(task.size));
+    bits.push(task.viaSw ? '浏览器下载 · 加速通道' : '浏览器下载');
+    return bits.join(' · ');
+  }
+  if (task.status === 'preparing') return '正在校验并准备下载...';
+  if (task.status === 'queued') return '等待上传' + (task.size > 0 ? ' · ' + formatSize(task.size) : '');
+  if (task.status === 'running') {
+    if (task.type === 'upload') {
+      const pct = task.size > 0 ? Math.min(100, Math.floor(task.loaded / task.size * 100)) : 0;
+      const speedText = task.speed > 0 ? ' · ' + formatSize(task.speed) + '/s' : '';
+      return pct + '% · ' + formatSize(task.loaded) + ' / ' + formatSize(task.size) + speedText;
     }
-    await writable.close();
-    if (downloadId === activeDownloadId) finishDownloadProgress(filename, size, true);
-  } catch (err) {
-    if (writable) await writable.abort().catch(() => {});
-    if (err?.name !== 'AbortError') {
-      console.error(err);
-      if (downloadId === activeDownloadId) finishDownloadProgress(filename, size, false);
-      showSnackbar('Download failed');
+    return '下载中...';
+  }
+  if (task.status === 'paused') {
+    return '已暂停 · ' + formatSize(task.loaded) + ' / ' + formatSize(task.size);
+  }
+  if (task.status === 'done') {
+    return '已完成 · ' + formatSize(task.size || task.loaded) + (task.path ? ' · ' + task.path : '');
+  }
+  if (task.status === 'error') return task.error ? '失败：' + task.error : '任务失败';
+  if (task.status === 'canceled') return '已取消' + (task.loaded > 0 ? ' · 已传输 ' + formatSize(task.loaded) : '');
+  return '';
+}
+
+function updateTransferBadge() {
+  const active = transferTasks.filter(function(t) { return isActiveTransferStatus(t.status); });
+  const count = active.length;
+  const running = active.some(function(t) { return t.status === 'running' || t.status === 'queued' || t.status === 'preparing'; });
+  const text = count > 99 ? '99+' : String(count);
+  ['transferBadge', 'sidebarTransferBadge'].forEach(function(id) {
+    const el = document.getElementById(id);
+    if (!el) return;
+    el.textContent = text;
+    el.classList.toggle('show', count > 0);
+    el.classList.toggle('active', running);
+  });
+  const summary = document.getElementById('transferSummary');
+  if (summary) {
+    if (!count) summary.textContent = '下载由浏览器下载管理器接管，这里保留记录与重试入口';
+    else {
+      const uploadActive = active.filter(function(t) { return t.type === 'upload'; }).length;
+      const downloadPreparing = active.filter(function(t) { return t.type === 'download'; }).length;
+      const bits = [];
+      if (uploadActive) bits.push('上传任务 ' + uploadActive + ' 个');
+      if (downloadPreparing) bits.push('下载准备中 ' + downloadPreparing + ' 个');
+      summary.textContent = bits.join(' · ');
     }
   }
+}
+
+function transferActionButtons(task) {
+  function btn(action, icon, title) {
+    return '<button class="transfer-act" type="button" data-transfer-action="' + action + '" title="' + title + '" aria-label="' + title + '"><span class="material-icons-round">' + icon + '</span></button>';
+  }
+  let out = '';
+  if (task.type === 'upload') {
+    if (task.status === 'running') out += btn('pause', 'pause', '暂停') + btn('cancel', 'close', '取消');
+    else if (task.status === 'queued' || task.status === 'preparing') out += btn('cancel', 'close', '取消');
+    else if (task.status === 'paused') out += btn('resume', 'play_arrow', '继续') + btn('cancel', 'close', '取消');
+    else if (task.status === 'error' || task.status === 'canceled') {
+      const rt = uploadRuntime.get(task.id);
+      if (rt && rt.file) out += btn('retry', 'refresh', '重试');
+      out += btn('remove', 'delete_outline', '移除记录');
+    } else out += btn('remove', 'delete_outline', '移除记录');
+  } else {
+    if (task.status === 'handed' || task.status === 'error' || task.status === 'canceled') {
+      if (task.target) out += btn('retry', 'refresh', task.status === 'handed' ? '重新下载' : '重试');
+      out += btn('remove', 'delete_outline', '移除记录');
+    } else if (task.status === 'done') {
+      out += btn('remove', 'delete_outline', '移除记录');
+    }
+  }
+  return out;
+}
+
+function transferItemHTML(task) {
+  const pct = task.size > 0 ? Math.max(0, Math.min(100, task.loaded / task.size * 100)) : 0;
+  const icon = task.type === 'upload' ? 'cloud_upload' : 'download';
+  const showBar = task.type === 'upload' && (task.status === 'running' || task.status === 'paused' || task.status === 'done' || task.status === 'error' || task.status === 'canceled');
+  const bar = showBar
+    ? '<div class="transfer-progress"><div class="transfer-progress-fill" style="width:' + pct.toFixed(1) + '%"></div></div>'
+    : '';
+  return '<div class="transfer-item type-' + task.type + ' status-' + escapeHtml(task.status) + '" data-id="' + escapeHtml(task.id) + '">'
+    + '<div class="transfer-type-icon"><span class="material-icons-round">' + icon + '</span></div>'
+    + '<div class="transfer-main">'
+    + '<div class="transfer-top"><span class="transfer-name" title="' + escapeHtml(task.name) + '">' + escapeHtml(task.name) + '</span>'
+    + '<span class="transfer-status st-' + escapeHtml(task.status) + '">' + escapeHtml(transferStatusLabel(task)) + '</span></div>'
+    + '<div class="transfer-sub">' + escapeHtml(transferSubtitle(task)) + '</div>'
+    + bar
+    + '</div>'
+    + '<div class="transfer-actions">' + transferActionButtons(task) + '</div>'
+    + '</div>';
+}
+
+function renderTransferPanel() {
+  if (!transferUiReady) return;
+  const listEl = document.getElementById('transferList');
+  if (!listEl) return;
+  updateTransferBadge();
+  const counts = { all: transferTasks.length, upload: 0, download: 0 };
+  transferTasks.forEach(function(t) { counts[t.type]++; });
+  const countAll = document.getElementById('transferCountAll');
+  const countUpload = document.getElementById('transferCountUpload');
+  const countDownload = document.getElementById('transferCountDownload');
+  if (countAll) countAll.textContent = counts.all ? String(counts.all) : '';
+  if (countUpload) countUpload.textContent = counts.upload ? String(counts.upload) : '';
+  if (countDownload) countDownload.textContent = counts.download ? String(counts.download) : '';
+  const tabs = document.querySelectorAll('.transfer-tab');
+  for (let i = 0; i < tabs.length; i++) tabs[i].classList.toggle('active', tabs[i].dataset.transferFilter === transferFilter);
+  const finished = transferTasks.filter(function(t) { return !isActiveTransferStatus(t.status); });
+  const clearBtn = document.getElementById('transferClearBtn');
+  if (clearBtn) clearBtn.disabled = finished.length === 0;
+
+  const filtered = transferTasks.filter(function(t) { return transferFilter === 'all' || t.type === transferFilter; });
+  if (!filtered.length) {
+    const emptyTitle = transferFilter === 'upload' ? '暂无上传任务' : (transferFilter === 'download' ? '暂无下载任务' : '暂无传输任务');
+    const emptyDesc = transferFilter === 'download' ? '点击文件下载后，记录会出现在这里，实际进度由浏览器下载管理器展示。' : '上传或下载文件后，任务进度会显示在这里。';
+    listEl.innerHTML = '<div class="transfer-empty"><span class="material-icons-round">swap_vert</span><strong>' + emptyTitle + '</strong><span>' + emptyDesc + '</span></div>';
+    return;
+  }
+  listEl.innerHTML = filtered.map(transferItemHTML).join('');
+}
+
+function updateTransferRowDOM(task) {
+  if (!transferDrawerOpen) return;
+  const row = document.querySelector('.transfer-item[data-id="' + task.id + '"]');
+  if (!row) return;
+  const sub = row.querySelector('.transfer-sub');
+  if (sub) sub.textContent = transferSubtitle(task);
+  const fill = row.querySelector('.transfer-progress-fill');
+  if (fill && task.size > 0) fill.style.width = Math.max(0, Math.min(100, task.loaded / task.size * 100)).toFixed(1) + '%';
+}
+
+function refreshTransferUI() {
+  updateTransferBadge();
+  if (transferDrawerOpen) renderTransferPanel();
+  if (transferDrawerOpen) {
+    clearTimeout(transferDrawerTimer);
+    transferDrawerTimer = setTimeout(function() { if (transferDrawerOpen) renderTransferPanel(); }, 600);
+  }
+}
+
+function ensureTransferUI() {
+  if (transferUiReady) return true;
+  const actions = document.querySelector('.app-bar-actions');
+  if (!actions) return false;
+
+  const trigger = document.createElement('button');
+  trigger.className = 'icon-btn transfer-trigger';
+  trigger.id = 'transferTrigger';
+  trigger.type = 'button';
+  trigger.title = '传输任务';
+  trigger.setAttribute('aria-label', '传输任务');
+  trigger.innerHTML = '<span class="material-icons-round">swap_vert</span><span class="transfer-badge" id="transferBadge"></span>';
+  trigger.addEventListener('click', function(e) { e.stopPropagation(); toggleTransferPanel(); });
+  actions.insertBefore(trigger, actions.firstChild);
+
+  const sidebarSection = document.querySelector('.sidebar .sidebar-section');
+  if (sidebarSection && document.getElementById('uploadModal')) {
+    const sideBtn = document.createElement('button');
+    sideBtn.className = 'sidebar-item';
+    sideBtn.id = 'sidebarTransferBtn';
+    sideBtn.type = 'button';
+    sideBtn.innerHTML = '<span class="material-icons-round">swap_vert</span> 传输任务 <span class="sidebar-badge" id="sidebarTransferBadge"></span>';
+    sideBtn.addEventListener('click', openTransferPanel);
+    sidebarSection.insertBefore(sideBtn, sidebarSection.children[1] || null);
+  }
+
+  const holder = document.createElement('div');
+  holder.innerHTML = '<div class="transfer-backdrop" id="transferBackdrop"></div>'
+    + '<aside class="transfer-drawer" id="transferDrawer" aria-hidden="true" aria-label="传输中心">'
+    + '<div class="transfer-header"><div class="transfer-heading">'
+    + '<div class="transfer-heading-title"><span class="material-icons-round">swap_vert</span>传输中心</div>'
+    + '<div class="transfer-summary" id="transferSummary"></div></div>'
+    + '<button class="icon-btn" id="transferCloseBtn" type="button" title="关闭" aria-label="关闭传输中心"><span class="material-icons-round">close</span></button></div>'
+    + '<div class="transfer-tabs" role="tablist">'
+    + '<button class="transfer-tab active" type="button" data-transfer-filter="all" role="tab">全部 <span class="transfer-tab-count" id="transferCountAll"></span></button>'
+    + '<button class="transfer-tab" type="button" data-transfer-filter="upload" role="tab">上传 <span class="transfer-tab-count" id="transferCountUpload"></span></button>'
+    + '<button class="transfer-tab" type="button" data-transfer-filter="download" role="tab">下载 <span class="transfer-tab-count" id="transferCountDownload"></span></button>'
+    + '<button class="transfer-clear" id="transferClearBtn" type="button">清除已结束</button>'
+    + '</div>'
+    + '<div class="transfer-list" id="transferList"></div>'
+    + '</aside>';
+  while (holder.firstChild) document.body.appendChild(holder.firstChild);
+
+  document.getElementById('transferBackdrop').addEventListener('click', closeTransferPanel);
+  document.getElementById('transferCloseBtn').addEventListener('click', closeTransferPanel);
+  document.getElementById('transferClearBtn').addEventListener('click', clearFinishedTransfers);
+  document.getElementById('transferList').addEventListener('click', function(e) {
+    const btn = e.target.closest('[data-transfer-action]');
+    if (!btn) return;
+    const item = btn.closest('.transfer-item');
+    if (!item) return;
+    handleTransferAction(item.dataset.id, btn.dataset.transferAction);
+  });
+  const tabs = document.querySelectorAll('.transfer-tab');
+  for (let i = 0; i < tabs.length; i++) {
+    tabs[i].addEventListener('click', function() { setTransferFilter(this.dataset.transferFilter); });
+  }
+  transferUiReady = true;
+  renderTransferPanel();
+  return true;
+}
+
+function openTransferPanel() {
+  ensureTransferUI();
+  if (!transferUiReady) return;
+  transferDrawerOpen = true;
+  document.getElementById('transferBackdrop').classList.add('open');
+  const drawer = document.getElementById('transferDrawer');
+  drawer.classList.add('open');
+  drawer.setAttribute('aria-hidden', 'false');
+  renderTransferPanel();
+}
+
+function closeTransferPanel() {
+  if (!transferUiReady) return;
+  transferDrawerOpen = false;
+  document.getElementById('transferBackdrop').classList.remove('open');
+  const drawer = document.getElementById('transferDrawer');
+  drawer.classList.remove('open');
+  drawer.setAttribute('aria-hidden', 'true');
+}
+
+function toggleTransferPanel() {
+  if (transferDrawerOpen) closeTransferPanel();
+  else openTransferPanel();
+}
+
+function setTransferFilter(filter) {
+  transferFilter = filter === 'upload' || filter === 'download' ? filter : 'all';
+  renderTransferPanel();
+}
+
+function clearFinishedTransfers() {
+  const before = transferTasks.length;
+  transferTasks = transferTasks.filter(function(t) {
+    if (isActiveTransferStatus(t.status)) return true;
+    if (uploadRuntime.has(t.id)) delete uploadRuntime.get(t.id);
+    return false;
+  });
+  if (transferTasks.length !== before) {
+    saveTransferHistory();
+    refreshTransferUI();
+  }
+}
+
+function removeTransferTask(id) {
+  const task = findTransferTask(id);
+  if (!task) return;
+  if (task.type === 'upload' && isActiveTransferStatus(task.status)) {
+    cancelUploadTask(id);
+  }
+  // Removing a download task only drops our record; the hidden iframe is left alone so an
+  // in-flight browser download is not aborted by DOM cleanup.
+  if (task.type === 'download') swDownloadFrames.delete(id);
+  transferTasks = transferTasks.filter(function(t) { return t.id !== id; });
+  const rt = uploadRuntime.get(id);
+  if (rt && !rt.running) uploadRuntime.delete(id);
+  saveTransferHistory();
+  refreshTransferUI();
+}
+
+function handleTransferAction(id, action) {
+  const task = findTransferTask(id);
+  if (!task) return;
+  if (action === 'pause') pauseUploadTask(id);
+  else if (action === 'resume') resumeUploadTask(id);
+  else if (action === 'cancel') cancelUploadTask(id);
+  else if (action === 'retry') {
+    if (task.type === 'upload') retryUploadTask(id);
+    else retryDownloadTask(task);
+  } else if (action === 'remove') removeTransferTask(id);
+}
+
+// ── Download: always hand off to the browser's native download manager ──
+function describeDownloadError(status) {
+  if (status === 401) return '登录状态已失效，请刷新页面后重新登录';
+  if (status === 403) return '没有权限下载该文件（可能需要分享密码）';
+  if (status === 404) return '文件不存在或已被删除';
+  if (status === 410) return '分享已过期或访问次数已用完';
+  if (status === 416) return '下载范围无效';
+  if (status >= 500) return '服务器暂时无法响应（HTTP ' + status + '）';
+  return '下载请求失败（HTTP ' + status + '）';
+}
+
+function registerDownloadServiceWorker() {
+  if (downloadServiceWorkerPromise) return downloadServiceWorkerPromise;
+  if (!('serviceWorker' in navigator)) {
+    downloadServiceWorkerPromise = Promise.resolve(false);
+    return downloadServiceWorkerPromise;
+  }
+  downloadServiceWorkerPromise = navigator.serviceWorker.register('/sw.js', { scope: '/' })
+    .then(function() { return navigator.serviceWorker.ready; })
+    .then(function() {
+      if (navigator.serviceWorker.controller) return true;
+      return new Promise(function(resolve) {
+        let settled = false;
+        function finish(value) {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          resolve(value);
+        }
+        const timer = setTimeout(function() { finish(!!navigator.serviceWorker.controller); }, 2500);
+        navigator.serviceWorker.addEventListener('controllerchange', function() { finish(true); }, { once: true });
+      });
+    })
+    .catch(function(err) {
+      console.warn('[download-sw] register failed', err && err.message ? err.message : err);
+      downloadServiceWorkerPromise = null;
+      return false;
+    });
+  setInterval(function() {
+    try {
+      if (navigator.serviceWorker.controller) navigator.serviceWorker.controller.postMessage({ type: 'PING' });
+    } catch (_) {}
+  }, 15000);
+  return downloadServiceWorkerPromise;
+}
+
+function ensureDownloadServiceWorker() {
+  if (navigator.serviceWorker && navigator.serviceWorker.controller) return Promise.resolve(true);
+  return registerDownloadServiceWorker()
+    .then(function(ok) { return !!(ok && navigator.serviceWorker && navigator.serviceWorker.controller); })
+    .catch(function() { return false; });
+}
+
+// Chromium ignores Service Workers for anchor[download] requests, so a large file that must be
+// relayed by the download Service Worker is started with a hidden iframe navigation instead.
+// The Service Worker answers that navigation with Content-Disposition: attachment, which hands
+// the stream to the browser's native download manager. The iframe is kept in the DOM until the
+// task ends: removing it early would cancel the in-flight download.
+const swDownloadFrames = new Map();
+
+function releaseSwDownloadFrame(taskId) {
+  if (!taskId) return;
+  const frame = swDownloadFrames.get(taskId);
+  if (!frame) return;
+  swDownloadFrames.delete(taskId);
+  setTimeout(function() {
+    try { frame.remove(); } catch (_) {}
+  }, 1500);
+}
+
+function triggerNativeBrowserDownload(url, filename, viaSw = false, taskId = '') {
+  if (viaSw) {
+    releaseSwDownloadFrame(taskId);
+    const frame = document.createElement('iframe');
+    frame.hidden = true;
+    frame.tabIndex = -1;
+    frame.setAttribute('aria-hidden', 'true');
+    frame.setAttribute('data-r2dl-frame', taskId || '1');
+    frame.style.display = 'none';
+    frame.src = url;
+    document.body.appendChild(frame);
+    if (taskId) swDownloadFrames.set(taskId, frame);
+    return;
+  }
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename || 'download';
+  a.rel = 'noopener';
+  a.style.display = 'none';
+  document.body.appendChild(a);
+  a.click();
+  setTimeout(function() { a.remove(); }, 1000);
 }
 
 function startDownload(path, size = 0) {
-  if (size >= RANGED_DOWNLOAD_THRESHOLD && 'showSaveFilePicker' in window) {
-    downloadInRanges(path, size);
-    return;
+  if (!path) return;
+  const filename = String(path).split('/').pop() || 'download';
+  return startDownloadByTarget(downloadUrl(path), filename, Number(size) || 0, '', path);
+}
+
+function retryDownloadTask(task) {
+  if (!task || !task.target) return;
+  return startDownloadByTarget(task.target, task.name || 'download', Number(task.size) || 0, task.id, task.path || '');
+}
+
+function startDownloadByTarget(target, filename, size, existingId, sourcePath) {
+  ensureTransferUI();
+  let task = existingId ? findTransferTask(existingId) : null;
+  if (!task) {
+    for (let i = 0; i < transferTasks.length; i++) {
+      const t = transferTasks[i];
+      if (t.type === 'download' && t.target === target && (t.status === 'handed' || t.status === 'error' || t.status === 'canceled')) {
+        task = t;
+        break;
+      }
+    }
   }
-  window.open(downloadUrl(path));
+  if (!task) {
+    task = createTransferTask({
+      type: 'download', name: filename, path: sourcePath || '', target: target,
+      size: Number(size) || 0, loaded: 0, status: 'preparing', error: '', viaSw: false
+    });
+  } else {
+    task.name = filename;
+    task.path = sourcePath || task.path || '';
+    task.target = target;
+    task.size = Number(size) || task.size || 0;
+    task.loaded = 0;
+    task.speed = 0;
+    task.status = 'preparing';
+    task.error = '';
+    task.viaSw = false;
+    task.updatedAt = Date.now();
+    transferTasks = [task].concat(transferTasks.filter(function(t) { return t.id !== task.id; }));
+  }
+  refreshTransferUI();
+  return prepareAndHandDownload(task);
+}
+
+async function prepareAndHandDownload(task) {
+  try {
+    const head = await fetch(task.target, { method: 'HEAD', credentials: 'same-origin', cache: 'no-store' });
+    if (!head.ok) throw new Error(describeDownloadError(head.status));
+    const headerSize = Number(head.headers.get('Content-Length') || 0);
+    const effectiveSize = headerSize > 0 ? headerSize : Number(task.size || 0);
+    let finalUrl = task.target;
+    let viaSw = false;
+    if (effectiveSize >= SW_DOWNLOAD_THRESHOLD) {
+      const swReady = await ensureDownloadServiceWorker();
+      if (swReady && navigator.serviceWorker && navigator.serviceWorker.controller) {
+        finalUrl = SW_DOWNLOAD_PATH + '?u=' + encodeURIComponent(task.target);
+        viaSw = true;
+      }
+    }
+    triggerNativeBrowserDownload(finalUrl, task.name, viaSw, task.id);
+    task.size = effectiveSize || task.size;
+    task.loaded = 0;
+    task.speed = 0;
+    task.status = 'handed';
+    task.viaSw = viaSw;
+    task.error = '';
+    task.updatedAt = Date.now();
+    saveTransferHistory();
+    refreshTransferUI();
+    showSnackbar('已开始下载，请在浏览器下载管理器中查看进度', '传输中心', openTransferPanel);
+  } catch (err) {
+    task.status = 'error';
+    task.error = (err && err.message) || '下载失败';
+    task.speed = 0;
+    task.updatedAt = Date.now();
+    saveTransferHistory();
+    refreshTransferUI();
+    showSnackbar('下载失败：' + task.error, '重试', function() { retryDownloadTask(task); });
+  }
+}
+
+function trackBatchDownload(zipName) {
+  ensureTransferUI();
+  const task = createTransferTask({
+    type: 'download', name: zipName || 'download.zip', path: '', target: '',
+    size: 0, loaded: 0, status: 'handed', error: '', viaSw: false
+  });
+  saveTransferHistory();
+  refreshTransferUI();
+  return task;
 }
 
 // ── View Mode ──
@@ -1945,6 +2598,9 @@ function batchDownloadForm(names) {
   document.body.appendChild(form);
   form.submit();
   setTimeout(() => form.remove(), 60000);
+  const zipTaskName = zipName.endsWith('.zip') ? zipName : zipName + '.zip';
+  trackBatchDownload(zipTaskName);
+  showSnackbar('正在打包下载 ' + names.length + ' 项，进度请在浏览器下载管理器中查看', '传输中心', openTransferPanel);
 }
 
 function downloadSelected() {
@@ -2201,10 +2857,12 @@ function showCtxMenu(e, name) {
 document.addEventListener('click', () => document.getElementById('contextMenu')?.classList.remove('open'));
 document.addEventListener('keydown', e => {
   if (e.key === 'Escape') {
+    const drawer = document.getElementById('transferDrawer');
+    if (drawer && drawer.classList.contains('open')) { closeTransferPanel(); return; }
     var po = document.getElementById('previewOverlay');
     if (po && po.classList.contains('open')) { closePreview(); return; }
-    clearSelection();
     document.getElementById('contextMenu')?.classList.remove('open');
+    clearSelection();
   }
 });
 
@@ -2633,59 +3291,27 @@ function closeNewFolder() { document.getElementById('newFolderModal')?.classList
 
 function handleDrop(e) {
   e.preventDefault();
+  e.stopPropagation();
   document.querySelector('.upload-zone')?.classList.remove('drag-over');
   uploadFiles(e.dataTransfer.files);
 }
 function handleDragOver(e) { e.preventDefault(); document.querySelector('.upload-zone')?.classList.add('drag-over'); }
 function handleDragLeave() { document.querySelector('.upload-zone')?.classList.remove('drag-over'); }
-function handleFileInput(e) { uploadFiles(e.target.files); }
+function handleFileInput(e) {
+  const files = e.target.files;
+  uploadFiles(files);
+  e.target.value = '';
+}
 
 const DIRECT_UPLOAD_LIMIT = 512 * 1024; // 512 KB - 小于此大小的文件直传主 R2，大于则走分布式存储
 const MULTIPART_DEFAULT_CHUNK = 32 * 1024 * 1024;
 const MULTIPART_MAX_CHUNK = 90 * 1024 * 1024;
 const MULTIPART_MAX_PARTS = 10000;
 
-function uploadFiles(files) {
-  if (!files.length) return;
-  const list = document.getElementById('progressList');
-  if (list) list.innerHTML = '';
-  const tasks = [...files].map(file => {
-    const item = document.createElement('div'); item.className = 'progress-item';
-    const nameRow = document.createElement('div'); nameRow.className = 'progress-item-name';
-    const nameSpan = document.createElement('span'); nameSpan.textContent = file.name;
-    const pctSpan = document.createElement('span'); pctSpan.textContent = '0%';
-    nameRow.append(nameSpan, pctSpan);
-    const bar = document.createElement('div'); bar.className = 'progress-bar';
-    const fill = document.createElement('div'); fill.className = 'progress-fill'; fill.style.width = '0%';
-    bar.append(fill); item.append(nameRow, bar);
-    if (list) list.append(item);
-
-    const path = currentPath ? currentPath + '/' + file.name : file.name;
-    return uploadSingleFile(file, path, fill, pctSpan);
-  });
-
-  Promise.allSettled(tasks).then(results => {
-    const failed = results.filter(result => result.status === 'rejected');
-    if (failed.length) {
-      const message = failed[0].reason?.message || '上传失败';
-      showSnackbar(failed.length + ' 个文件上传失败：' + message);
-      return;
-    }
-    showSnackbar('上传完成', '刷新', () => location.reload());
-  });
-}
-
-function uploadSingleFile(file, path, fill, pctSpan) {
-  if (file.size <= DIRECT_UPLOAD_LIMIT) {
-    return uploadDirect(file, path, fill, pctSpan);
-  }
-  // 优先走分布式存储，失败时给出明确提示再回退到 R2 分片上传
-  return uploadDistributed(file, path, fill, pctSpan)
-    .catch(err => {
-      console.warn('[分布式上传失败，回退到主 R2 分片上传]', err?.message || err);
-      showSnackbar('分布式存储不可用，使用主 R2 上传', '', null);
-      return uploadMultipart(file, path, fill, pctSpan);
-    });
+function makeUploadAbortError() {
+  const err = new Error('upload aborted');
+  err.name = 'AbortError';
+  return err;
 }
 
 function uploadErrorMessage(xhr, fallback = 'upload failed') {
@@ -2694,219 +3320,609 @@ function uploadErrorMessage(xhr, fallback = 'upload failed') {
   try {
     const data = JSON.parse(text);
     return data.error || data.message || fallback;
-  } catch {
+  } catch (_) {
     return text.slice(0, 200) || fallback;
   }
 }
 
 async function fetchErrorMessage(res, fallback) {
-  const text = await res.text().catch(() => '');
+  const text = await res.text().catch(function() { return ''; });
   if (!text) return fallback;
   try {
     const data = JSON.parse(text);
     return data.error || data.message || fallback;
-  } catch {
+  } catch (_) {
     return text.slice(0, 200) || fallback;
   }
 }
 
-function uploadDirect(file, path, fill, pctSpan) {
-  return new Promise((resolve, reject) => {
-    const speedOf = trackTransferSpeed();
+function createUploadRuntime(id, file, path) {
+  return {
+    id: id,
+    file: file,
+    path: path,
+    running: false,
+    paused: false,
+    cancelled: false,
+    runToken: 0,
+    abortController: null,
+    currentXhr: null,
+    uploadId: '',
+    parts: [],
+    sessionId: '',
+    distParts: null,
+    doneDistParts: null,
+    uploadedBytes: 0
+  };
+}
+
+function abortUploadRuntime(rt) {
+  if (!rt) return;
+  if (rt.abortController) {
+    try { rt.abortController.abort(); } catch (_) {}
+  }
+  if (rt.currentXhr) {
+    try { rt.currentXhr.abort(); } catch (_) {}
+  }
+}
+
+function cleanupUploadSession(rt) {
+  if (!rt) return;
+  if (rt.uploadId) {
+    const uploadId = rt.uploadId;
+    rt.uploadId = '';
+    rt.parts = [];
+    fetch('/api/multipart/abort', {
+      method: 'POST',
+      headers: jsonHeaders(),
+      body: JSON.stringify({ path: rt.path, uploadId: uploadId })
+    }).catch(function() {});
+  }
+  if (rt.sessionId) {
+    const sessionId = rt.sessionId;
+    rt.sessionId = '';
+    rt.distParts = null;
+    rt.doneDistParts = null;
+    fetch('/api/distributed/abort', {
+      method: 'POST',
+      headers: jsonHeaders(),
+      body: JSON.stringify({ sessionId: sessionId })
+    }).catch(function() {});
+  }
+  rt.uploadedBytes = 0;
+}
+
+function uploadFiles(files, targetPath) {
+  const list = Array.prototype.slice.call(files || []).filter(Boolean);
+  if (!list.length) return;
+  ensureTransferUI();
+  const basePath = targetPath !== undefined ? targetPath : currentPath;
+  list.forEach(function(file) {
+    const path = basePath ? basePath + '/' + file.name : file.name;
+    const task = createTransferTask({
+      type: 'upload', name: file.name, path: path, target: '',
+      size: file.size, loaded: 0, speed: 0, status: 'queued', error: ''
+    });
+    uploadRuntime.set(task.id, createUploadRuntime(task.id, file, path));
+    uploadQueue.push(task.id);
+  });
+  saveTransferHistory();
+  refreshTransferUI();
+  showSnackbar('已添加 ' + list.length + ' 个上传任务', '查看', openTransferPanel);
+  closeUpload();
+  pumpUploadQueue();
+}
+
+function pumpUploadQueue() {
+  while (activeUploadCount < MAX_CONCURRENT_UPLOADS && uploadQueue.length) {
+    const id = uploadQueue.shift();
+    const task = findTransferTask(id);
+    const rt = uploadRuntime.get(id);
+    if (!task || !rt || !rt.file || rt.running) continue;
+    if (task.status === 'canceled' || task.status === 'paused' || task.status === 'error' || task.status === 'done') continue;
+    activeUploadCount++;
+    rt.running = true;
+    runUploadTask(task, rt).catch(function(err) {
+      console.error('[upload] unexpected error', err);
+    }).then(function() {
+      rt.running = false;
+      activeUploadCount = Math.max(0, activeUploadCount - 1);
+      pumpUploadQueue();
+      maybeFinishUploadBatch();
+    });
+  }
+}
+
+function maybeFinishUploadBatch() {
+  if (activeUploadCount > 0 || uploadQueue.length > 0) return;
+  const pending = transferTasks.some(function(t) {
+    return t.type === 'upload' && (t.status === 'queued' || t.status === 'paused' || t.status === 'running' || t.status === 'preparing');
+  });
+  if (pending) return;
+  const stats = uploadBatchStats;
+  if (!stats.done && !stats.failed) return;
+  uploadBatchStats = { done: 0, failed: 0 };
+  if (stats.done > 0) refreshDirectoryView();
+  if (stats.failed > 0) {
+    showSnackbar('上传结束：成功 ' + stats.done + ' 个，失败 ' + stats.failed + ' 个', '传输中心', openTransferPanel);
+  } else {
+    showSnackbar('上传完成 ' + stats.done + ' 个文件', '传输中心', openTransferPanel);
+  }
+}
+
+function pauseUploadTask(id) {
+  const task = findTransferTask(id);
+  const rt = uploadRuntime.get(id);
+  if (!task || !rt) return;
+  if (task.status === 'queued') {
+    rt.paused = true;
+    task.status = 'paused';
+    task.speed = 0;
+    task.updatedAt = Date.now();
+    saveTransferHistory();
+    refreshTransferUI();
+    return;
+  }
+  if (task.status !== 'running' && task.status !== 'preparing') return;
+  rt.paused = true;
+  task.status = 'paused';
+  task.speed = 0;
+  if (rt.uploadedBytes) task.loaded = rt.uploadedBytes;
+  task.updatedAt = Date.now();
+  abortUploadRuntime(rt);
+  saveTransferHistory();
+  refreshTransferUI();
+}
+
+function resumeUploadTask(id) {
+  const task = findTransferTask(id);
+  const rt = uploadRuntime.get(id);
+  if (!task || !rt || !rt.file) return;
+  if (task.status !== 'paused') return;
+  rt.paused = false;
+  rt.cancelled = false;
+  task.status = 'queued';
+  task.error = '';
+  task.updatedAt = Date.now();
+  uploadQueue.unshift(id);
+  saveTransferHistory();
+  refreshTransferUI();
+  pumpUploadQueue();
+}
+
+function cancelUploadTask(id) {
+  const task = findTransferTask(id);
+  const rt = uploadRuntime.get(id);
+  if (!task) return;
+  if (rt) {
+    rt.paused = false;
+    rt.cancelled = true;
+    rt.runToken = (rt.runToken || 0) + 1;
+    abortUploadRuntime(rt);
+    cleanupUploadSession(rt);
+  }
+  task.status = 'canceled';
+  task.speed = 0;
+  task.updatedAt = Date.now();
+  saveTransferHistory();
+  refreshTransferUI();
+}
+
+function retryUploadTask(id) {
+  const task = findTransferTask(id);
+  const rt = uploadRuntime.get(id);
+  if (!task || !rt || !rt.file) {
+    showSnackbar('原文件已不可用，请重新选择文件上传');
+    return;
+  }
+  rt.paused = false;
+  rt.cancelled = false;
+  task.status = 'queued';
+  task.error = '';
+  task.speed = 0;
+  if (rt.uploadedBytes) task.loaded = rt.uploadedBytes;
+  task.updatedAt = Date.now();
+  uploadQueue.unshift(id);
+  saveTransferHistory();
+  refreshTransferUI();
+  pumpUploadQueue();
+}
+
+function reportUploadProgress(task, rt, loaded, total, speed) {
+  task.status = 'running';
+  task.loaded = Math.max(0, Math.min(loaded, total));
+  task.size = total;
+  task.speed = speed > 0 ? speed : 0;
+  task.updatedAt = Date.now();
+  updateTransferRowDOM(task);
+}
+
+function uploadXhr(rt, method, url, headers, body, onProgress, token) {
+  return new Promise(function(resolve, reject) {
+    if (rt.runToken !== token || rt.paused || rt.cancelled) {
+      reject(makeUploadAbortError());
+      return;
+    }
     const xhr = new XMLHttpRequest();
-    xhr.open('POST', '/api/upload?path=' + encodeURIComponent(path));
-    xhr.setRequestHeader('X-R2Drive-CSRF', 'same-origin');
-    xhr.upload.onprogress = e => {
-      if (e.lengthComputable) {
-        const pct = Math.round(e.loaded / e.total * 100);
-        fill.style.width = pct + '%'; pctSpan.textContent = formatTransferStats(e.loaded, e.total, speedOf(e.loaded, e.loaded >= e.total), false);
-      }
+    xhr.open(method, url);
+    Object.keys(headers || {}).forEach(function(key) { xhr.setRequestHeader(key, headers[key]); });
+    if (typeof onProgress === 'function') {
+      xhr.upload.onprogress = function(e) {
+        if (e.lengthComputable && rt.runToken === token && !rt.paused && !rt.cancelled) onProgress(e.loaded, e.total);
+      };
+    }
+    xhr.onload = function() {
+      if (rt.currentXhr === xhr) rt.currentXhr = null;
+      if (xhr.status >= 200 && xhr.status < 300) resolve(xhr);
+      else reject(new Error(uploadErrorMessage(xhr, 'upload failed (HTTP ' + xhr.status + ')')));
     };
-    xhr.onload = () => {
-      if (xhr.status === 200) {
-        fill.classList.add('done'); pctSpan.textContent = formatTransferStats(file.size, file.size, 0, true); resolve();
-      } else {
-        fill.classList.add('error'); pctSpan.textContent = '✗'; reject(new Error(uploadErrorMessage(xhr)));
-      }
+    xhr.onerror = function() {
+      if (rt.currentXhr === xhr) rt.currentXhr = null;
+      reject(new Error('网络错误，请检查连接后重试'));
     };
-    xhr.onerror = () => {
-      fill.classList.add('error'); pctSpan.textContent = '✗'; reject(new Error('upload failed'));
+    xhr.onabort = function() {
+      if (rt.currentXhr === xhr) rt.currentXhr = null;
+      reject(makeUploadAbortError());
     };
-    xhr.send(file);
+    xhr.ontimeout = function() {
+      if (rt.currentXhr === xhr) rt.currentXhr = null;
+      reject(new Error('请求超时，请重试'));
+    };
+    rt.currentXhr = xhr;
+    try {
+      xhr.send(body);
+    } catch (err) {
+      if (rt.currentXhr === xhr) rt.currentXhr = null;
+      reject(err);
+    }
   });
 }
 
-async function uploadMultipart(file, path, fill, pctSpan) {
+async function uploadDirectTask(task, rt, file, token) {
+  const speedOf = trackTransferSpeed(0);
+  await uploadXhr(rt, 'POST', '/api/upload?path=' + encodeURIComponent(rt.path), { 'X-R2Drive-CSRF': 'same-origin' }, file, function(loaded, total) {
+    reportUploadProgress(task, rt, loaded, total, speedOf(loaded, loaded >= total));
+  }, token);
+  rt.uploadedBytes = file.size;
+}
+
+async function uploadMultipartTask(task, rt, file, token) {
   const chunkSize = Math.min(MULTIPART_MAX_CHUNK, Math.max(MULTIPART_DEFAULT_CHUNK, Math.ceil(file.size / MULTIPART_MAX_PARTS)));
   const totalParts = Math.ceil(file.size / chunkSize);
-  if (totalParts > MULTIPART_MAX_PARTS) {
-    fill.classList.add('error'); pctSpan.textContent = '文件过大';
-    throw new Error('too many multipart chunks');
-  }
+  if (totalParts > MULTIPART_MAX_PARTS) throw new Error('文件过大，超过分片上传上限');
+  const signal = rt.abortController.signal;
 
-  let uploadId = '';
-  const parts = [];
-  let uploadedBytes = 0;
-  const speedOf = trackTransferSpeed();
-
-  try {
+  if (!rt.uploadId) {
     const initRes = await fetch('/api/multipart/init', {
       method: 'POST',
       headers: jsonHeaders(),
-      body: JSON.stringify({ path, contentType: file.type || '' })
+      body: JSON.stringify({ path: rt.path, contentType: file.type || '' }),
+      signal: signal
     });
-    if (!initRes.ok) throw new Error(await fetchErrorMessage(initRes, 'multipart init failed'));
+    if (!initRes.ok) throw new Error(await fetchErrorMessage(initRes, '分片上传初始化失败'));
     const initData = await initRes.json();
-    uploadId = initData.uploadId;
-
-    for (let partNumber = 1; partNumber <= totalParts; partNumber++) {
-      const start = (partNumber - 1) * chunkSize;
-      const end = Math.min(file.size, start + chunkSize);
-      const chunk = file.slice(start, end);
-      const part = await uploadMultipartPart(path, uploadId, partNumber, chunk, loaded => {
-        const pct = Math.min(99, Math.round((uploadedBytes + loaded) / file.size * 100));
-        fill.style.width = pct + '%';
-        const current = uploadedBytes + loaded;
-        pctSpan.textContent = formatTransferStats(current, file.size, speedOf(current, current >= file.size), false);
-      });
-      uploadedBytes += chunk.size;
-      parts.push(part);
-    }
-
-    const completeRes = await fetch('/api/multipart/complete', {
-      method: 'POST',
-      headers: jsonHeaders(),
-      body: JSON.stringify({ path, uploadId, parts })
-    });
-    if (!completeRes.ok) throw new Error(await fetchErrorMessage(completeRes, 'multipart complete failed'));
-    fill.style.width = '100%';
-    fill.classList.add('done');
-    pctSpan.textContent = formatTransferStats(file.size, file.size, 0, true);
-  } catch (err) {
-    if (uploadId) {
-      fetch('/api/multipart/abort', {
-        method: 'POST',
-        headers: jsonHeaders(),
-        body: JSON.stringify({ path, uploadId })
-      }).catch(() => {});
-    }
-    fill.classList.add('error');
-    pctSpan.textContent = '✗';
-    throw err;
+    if (!initData.uploadId) throw new Error('分片上传初始化失败：缺少 uploadId');
+    rt.uploadId = initData.uploadId;
+    rt.parts = [];
   }
-}
+  if (!Array.isArray(rt.parts)) rt.parts = [];
 
-function uploadMultipartPart(path, uploadId, partNumber, chunk, onProgress) {
-  return new Promise((resolve, reject) => {
-    const xhr = new XMLHttpRequest();
-    const url = '/api/multipart/part?path=' + encodeURIComponent(path)
-      + '&uploadId=' + encodeURIComponent(uploadId)
-      + '&partNumber=' + partNumber;
-    xhr.open('POST', url);
-    xhr.setRequestHeader('X-R2Drive-CSRF', 'same-origin');
-    xhr.upload.onprogress = e => {
-      if (e.lengthComputable) onProgress(e.loaded);
-    };
-    xhr.onload = () => {
-      if (xhr.status !== 200) {
-        reject(new Error(uploadErrorMessage(xhr, 'multipart part failed')));
-        return;
-      }
-      try {
-        resolve(JSON.parse(xhr.responseText));
-      } catch (err) {
-        reject(err);
-      }
-    };
-    xhr.onerror = () => reject(new Error('multipart part failed'));
-    xhr.send(chunk);
-  });
-}
+  let uploadedBytes = Number(rt.uploadedBytes || 0);
+  const speedOf = trackTransferSpeed(uploadedBytes);
+  let partNumber = Math.min(totalParts, rt.parts.length) + 1;
+  for (; partNumber <= totalParts; partNumber++) {
+    if (rt.paused || rt.cancelled || rt.runToken !== token) throw makeUploadAbortError();
+    const start = (partNumber - 1) * chunkSize;
+    const end = Math.min(file.size, start + chunkSize);
+    const chunk = file.slice(start, end);
+    let xhr;
+    try {
+      xhr = await uploadXhr(rt, 'POST', '/api/multipart/part?path=' + encodeURIComponent(rt.path) + '&uploadId=' + encodeURIComponent(rt.uploadId) + '&partNumber=' + partNumber, { 'X-R2Drive-CSRF': 'same-origin' }, chunk, function(loaded) {
+        const current = uploadedBytes + loaded;
+        reportUploadProgress(task, rt, current, file.size, speedOf(current, current >= file.size));
+      }, token);
+    } catch (err) {
+      if (rt.paused || rt.cancelled || rt.runToken !== token) throw err;
+      throw new Error('分片 ' + partNumber + ' 上传失败：' + (err.message || '未知错误'));
+    }
+    let part;
+    try { part = JSON.parse(xhr.responseText); } catch (_) { throw new Error('分片 ' + partNumber + ' 响应格式错误'); }
+    rt.parts.push(part);
+    rt.uploadedBytes = uploadedBytes + chunk.size;
+    uploadedBytes = rt.uploadedBytes;
+    reportUploadProgress(task, rt, uploadedBytes, file.size, speedOf(uploadedBytes, uploadedBytes >= file.size));
+  }
 
-async function uploadDistributed(file, path, fill, pctSpan) {
-  const chunkSize = Math.min(MULTIPART_MAX_CHUNK, Math.max(MULTIPART_DEFAULT_CHUNK, Math.ceil(file.size / MULTIPART_MAX_PARTS)));
-  const totalParts = Math.ceil(file.size / chunkSize);
-  if (totalParts > MULTIPART_MAX_PARTS) throw new Error('too many distributed chunks');
-
-  const initRes = await fetch('/api/distributed/init', {
+  if (rt.paused || rt.cancelled || rt.runToken !== token) throw makeUploadAbortError();
+  const completeRes = await fetch('/api/multipart/complete', {
     method: 'POST',
     headers: jsonHeaders(),
-    body: JSON.stringify({
-      path,
-      size: file.size,
-      contentType: file.type || '',
-      chunkSize,
-      parts: totalParts
-    })
+    body: JSON.stringify({ path: rt.path, uploadId: rt.uploadId, parts: rt.parts }),
+    signal: signal
   });
-  if (!initRes.ok) {
-    const errMsg = await fetchErrorMessage(initRes, '分布式存储不可用');
-    throw new Error(errMsg + (initRes.status === 409 ? '（文件过小）' : ''));
-  }
-  const session = await initRes.json();
-  const sessionId = session.sessionId;
-  const speedOf = trackTransferSpeed();
+  if (!completeRes.ok) throw new Error(await fetchErrorMessage(completeRes, '分片上传合并失败'));
+  rt.uploadId = '';
+  rt.parts = [];
+}
 
-  // 打印分片分布情况到控制台，便于确认是否真正分布
-  if (session.distribution && session.distribution.length > 0) {
-    const totalBytes = session.distribution.reduce((s, d) => s + d.bytes, 0);
-    console.log('[分布式存储] 分片分布 (' + formatSize(totalBytes) + ')：',
-      session.distribution.map(d => d.nodeName + ': ' + d.parts + ' 个分片, ' + formatSize(d.bytes)).join(' | '));
-  }
+async function uploadDistributedTask(task, rt, file, token) {
+  const chunkSize = Math.min(MULTIPART_MAX_CHUNK, Math.max(MULTIPART_DEFAULT_CHUNK, Math.ceil(file.size / MULTIPART_MAX_PARTS)));
+  const totalParts = Math.ceil(file.size / chunkSize);
+  if (totalParts > MULTIPART_MAX_PARTS) throw new Error('文件过大，超过分布式上传上限');
+  const signal = rt.abortController.signal;
 
-  let uploadedBytes = 0;
-  try {
-    for (let index = 0; index < totalParts; index++) {
-      const partInfo = session.parts[index];
-      const start = index * chunkSize;
-      const end = Math.min(file.size, start + chunkSize);
-      const chunk = file.slice(start, end);
-      await uploadDistributedPart(partInfo, chunk, loaded => {
-        const pct = Math.min(99, Math.round((uploadedBytes + loaded) / file.size * 100));
-        fill.style.width = pct + '%';
-        const current = uploadedBytes + loaded;
-        pctSpan.textContent = formatTransferStats(current, file.size, speedOf(current, current >= file.size), false);
-      });
-      uploadedBytes += chunk.size;
-    }
-
-    const completeRes = await fetch('/api/distributed/complete', {
-      method: 'POST',
-      headers: jsonHeaders(),
-      body: JSON.stringify({ sessionId })
-    });
-    if (!completeRes.ok) throw new Error(await fetchErrorMessage(completeRes, 'distributed complete failed'));
-    fill.style.width = '100%';
-    fill.classList.add('done');
-    pctSpan.textContent = formatTransferStats(file.size, file.size, 0, true);
-  } catch (err) {
-    if (sessionId) {
-      await fetch('/api/distributed/abort', {
+  if (!rt.sessionId || !Array.isArray(rt.distParts)) {
+    let initRes;
+    try {
+      initRes = await fetch('/api/distributed/init', {
         method: 'POST',
         headers: jsonHeaders(),
-        body: JSON.stringify({ sessionId })
-      }).catch(() => {});
+        body: JSON.stringify({
+          path: rt.path,
+          size: file.size,
+          contentType: file.type || '',
+          chunkSize: chunkSize,
+          parts: totalParts
+        }),
+        signal: signal
+      });
+    } catch (err) {
+      if (rt.paused || rt.cancelled || rt.runToken !== token) throw err;
+      const netErr = new Error('无法连接服务器，分布式上传初始化失败');
+      netErr.distributedInitFailed = true;
+      throw netErr;
     }
-    throw err;
+    if (!initRes.ok) {
+      const msg = await fetchErrorMessage(initRes, '分布式存储不可用');
+      const distErr = new Error(msg);
+      distErr.distributedInitFailed = true;
+      throw distErr;
+    }
+    const session = await initRes.json();
+    if (!session.sessionId || !Array.isArray(session.parts)) {
+      const badErr = new Error('分布式上传初始化失败：响应格式错误');
+      badErr.distributedInitFailed = true;
+      throw badErr;
+    }
+    rt.sessionId = session.sessionId;
+    rt.distParts = session.parts;
+    rt.doneDistParts = rt.doneDistParts || new Set();
+  }
+
+  let uploadedBytes = Number(rt.uploadedBytes || 0);
+  const speedOf = trackTransferSpeed(uploadedBytes);
+  for (let index = 0; index < rt.distParts.length; index++) {
+    if (rt.doneDistParts.has(index)) continue;
+    if (rt.paused || rt.cancelled || rt.runToken !== token) throw makeUploadAbortError();
+    const partInfo = rt.distParts[index];
+    const start = index * chunkSize;
+    const end = Math.min(file.size, start + chunkSize);
+    const chunk = file.slice(start, end);
+    const headers = {};
+    if (String(partInfo.uploadUrl || '').startsWith('/')) headers['X-R2Drive-CSRF'] = 'same-origin';
+    if (partInfo.token) headers['Authorization'] = 'Bearer ' + partInfo.token;
+    const partLabel = partInfo.partNumber || (index + 1);
+    try {
+      await uploadXhr(rt, 'PUT', partInfo.uploadUrl, headers, chunk, function(loaded) {
+        const current = uploadedBytes + loaded;
+        reportUploadProgress(task, rt, current, file.size, speedOf(current, current >= file.size));
+      }, token);
+    } catch (err) {
+      if (rt.paused || rt.cancelled || rt.runToken !== token) throw err;
+      throw new Error('分片 ' + partLabel + ' 上传失败：' + (err.message || '未知错误'));
+    }
+    rt.doneDistParts.add(index);
+    rt.uploadedBytes = uploadedBytes + chunk.size;
+    uploadedBytes = rt.uploadedBytes;
+    reportUploadProgress(task, rt, uploadedBytes, file.size, speedOf(uploadedBytes, uploadedBytes >= file.size));
+  }
+
+  if (rt.paused || rt.cancelled || rt.runToken !== token) throw makeUploadAbortError();
+  const completeRes = await fetch('/api/distributed/complete', {
+    method: 'POST',
+    headers: jsonHeaders(),
+    body: JSON.stringify({ sessionId: rt.sessionId }),
+    signal: signal
+  });
+  if (!completeRes.ok) throw new Error(await fetchErrorMessage(completeRes, '分布式上传合并失败'));
+  rt.sessionId = '';
+  rt.distParts = null;
+  rt.doneDistParts = null;
+}
+
+async function runUploadTask(task, rt) {
+  const file = rt.file;
+  if (!file) {
+    task.status = 'error';
+    task.error = '文件已失效，请重新选择文件上传';
+    task.updatedAt = Date.now();
+    saveTransferHistory();
+    refreshTransferUI();
+    return;
+  }
+  const token = ++rt.runToken;
+  rt.paused = false;
+  rt.cancelled = false;
+  rt.abortController = new AbortController();
+  task.status = 'running';
+  task.error = '';
+  task.speed = 0;
+  task.loaded = Number(rt.uploadedBytes || 0);
+  task.updatedAt = Date.now();
+  refreshTransferUI();
+
+  try {
+    if (file.size <= DIRECT_UPLOAD_LIMIT) {
+      await uploadDirectTask(task, rt, file, token);
+    } else {
+      try {
+        await uploadDistributedTask(task, rt, file, token);
+      } catch (err) {
+        if (rt.paused || rt.cancelled || rt.runToken !== token) return;
+        if (err && err.distributedInitFailed) {
+          console.warn('[分布式上传初始化失败，回退到主 R2 分片上传]', err.message || err);
+          showSnackbar('分布式存储不可用，已改用主 R2 分片上传', '', null);
+          rt.sessionId = '';
+          rt.distParts = null;
+          rt.doneDistParts = null;
+          await uploadMultipartTask(task, rt, file, token);
+        } else {
+          throw err;
+        }
+      }
+    }
+    if (rt.paused || rt.cancelled || rt.runToken !== token) return;
+    task.status = 'done';
+    task.loaded = file.size;
+    task.size = file.size;
+    task.speed = 0;
+    task.error = '';
+    task.updatedAt = Date.now();
+    uploadBatchStats.done++;
+    uploadRuntime.delete(task.id);
+    saveTransferHistory();
+    refreshTransferUI();
+  } catch (err) {
+    if (rt.paused || rt.cancelled || rt.runToken !== token) return;
+    task.status = 'error';
+    task.speed = 0;
+    task.error = (err && err.message) || '上传失败';
+    task.loaded = Number(rt.uploadedBytes || task.loaded || 0);
+    task.updatedAt = Date.now();
+    uploadBatchStats.failed++;
+    saveTransferHistory();
+    refreshTransferUI();
   }
 }
 
-function uploadDistributedPart(partInfo, chunk, onProgress) {
-  return new Promise((resolve, reject) => {
-    const xhr = new XMLHttpRequest();
-    xhr.open('PUT', partInfo.uploadUrl);
-    if (String(partInfo.uploadUrl || '').startsWith('/')) xhr.setRequestHeader('X-R2Drive-CSRF', 'same-origin');
-    if (partInfo.token) xhr.setRequestHeader('Authorization', 'Bearer ' + partInfo.token);
-    xhr.upload.onprogress = e => {
-      if (e.lengthComputable) onProgress(e.loaded);
-    };
-    xhr.onload = () => {
-      if (xhr.status >= 200 && xhr.status < 300) resolve();
-      else reject(new Error('分片 ' + (partInfo.partNumber || '?') + ' 上传失败 (HTTP ' + xhr.status + ')：' + (xhr.responseText || '').slice(0, 120)));
-    };
-    xhr.onerror = () => reject(new Error('分片 ' + (partInfo.partNumber || '?') + ' 网络错误：' + partInfo.uploadUrl));
-    xhr.send(chunk);
+async function refreshDirectoryView() {
+  try {
+    const res = await fetch(location.href, { cache: 'no-store', credentials: 'same-origin' });
+    if (!res.ok) throw new Error('HTTP ' + res.status);
+    const html = await res.text();
+    const doc = new DOMParser().parseFromString(html, 'text/html');
+    const newGrid = doc.getElementById('fileGrid');
+    const newList = doc.getElementById('fileList');
+    const curGrid = document.getElementById('fileGrid');
+    const curList = document.getElementById('fileList');
+    if (!newGrid || !newList || !curGrid || !curList) {
+      location.reload();
+      return false;
+    }
+    curGrid.innerHTML = newGrid.innerHTML;
+    curList.innerHTML = newList.innerHTML;
+    setView(viewMode);
+    syncSelectionDom();
+    updateSelectionBar();
+    updateActionBar();
+    updateStorageInfo();
+    applyFileFilter();
+    return true;
+  } catch (err) {
+    console.warn('[refresh] failed, fallback to reload', err && err.message ? err.message : err);
+    location.reload();
+    return false;
+  }
+}
+
+// ── Toolbar search (filters the current folder in place) ──
+function applyFileFilter() {
+  const input = document.getElementById('fileSearchInput');
+  const query = input ? input.value.trim().toLowerCase() : '';
+  const clearBtn = document.getElementById('fileSearchClear');
+  if (clearBtn) clearBtn.hidden = !query;
+  let matchCount = 0;
+  document.querySelectorAll('#fileGrid .file-card[data-name], #fileList tr[data-name]').forEach(function(el) {
+    const match = !query || String(el.dataset.name || '').toLowerCase().includes(query);
+    el.style.display = match ? '' : 'none';
+    if (match) matchCount++;
   });
+  const empty = document.getElementById('searchEmpty');
+  if (empty) {
+    empty.hidden = !(query && matchCount === 0);
+    if (!empty.hidden) {
+      empty.innerHTML = '<span class="material-icons-round">search_off</span><div>当前文件夹没有匹配「' + escapeHtml(input.value.trim()) + '」的文件</div>';
+    }
+  }
+}
+
+function ensureToolbarSearch() {
+  const toolbar = document.querySelector('.toolbar');
+  if (!toolbar || document.getElementById('fileSearchInput')) return;
+  const wrap = document.createElement('div');
+  wrap.className = 'toolbar-search';
+  wrap.innerHTML = '<span class="material-icons-round">search</span>'
+    + '<input id="fileSearchInput" type="search" placeholder="搜索当前文件夹（按 / 聚焦）" autocomplete="off" spellcheck="false" aria-label="搜索当前文件夹">'
+    + '<button class="icon-btn" id="fileSearchClear" type="button" title="清除搜索" aria-label="清除搜索" hidden><span class="material-icons-round">close</span></button>';
+  const right = toolbar.querySelector('.toolbar-right');
+  toolbar.insertBefore(wrap, right || null);
+  const input = document.getElementById('fileSearchInput');
+  const clearBtn = document.getElementById('fileSearchClear');
+  input.addEventListener('input', applyFileFilter);
+  input.addEventListener('keydown', function(e) {
+    if (e.key === 'Escape') {
+      e.stopPropagation();
+      input.value = '';
+      applyFileFilter();
+      input.blur();
+    }
+  });
+  clearBtn.addEventListener('click', function() {
+    input.value = '';
+    applyFileFilter();
+    input.focus();
+  });
+  const main = document.querySelector('main.main');
+  if (main) {
+    const empty = document.createElement('div');
+    empty.className = 'search-empty';
+    empty.id = 'searchEmpty';
+    empty.hidden = true;
+    main.appendChild(empty);
+  }
+}
+
+// ── Global drag & drop upload overlay ──
+function initGlobalDropUpload() {
+  if (!document.getElementById('uploadModal')) return; // management page only
+  const overlay = document.createElement('div');
+  overlay.className = 'drop-overlay';
+  overlay.id = 'dropOverlay';
+  overlay.innerHTML = '<div class="drop-overlay-card"><span class="material-icons-round">cloud_upload</span><strong>松开即可上传</strong><span>文件将上传到当前文件夹，并加入传输中心</span></div>';
+  document.body.appendChild(overlay);
+  let depth = 0;
+  function hasFiles(e) {
+    const types = e.dataTransfer && e.dataTransfer.types;
+    if (!types) return false;
+    for (let i = 0; i < types.length; i++) if (types[i] === 'Files') return true;
+    return false;
+  }
+  function hide() { depth = 0; overlay.classList.remove('open'); }
+  document.addEventListener('dragenter', function(e) {
+    if (!hasFiles(e)) return;
+    e.preventDefault();
+    depth++;
+    overlay.classList.add('open');
+  });
+  document.addEventListener('dragover', function(e) {
+    if (!hasFiles(e)) return;
+    e.preventDefault();
+    e.dataTransfer.dropEffect = 'copy';
+  });
+  document.addEventListener('dragleave', function(e) {
+    if (!hasFiles(e)) return;
+    depth = Math.max(0, depth - 1);
+    if (depth === 0) overlay.classList.remove('open');
+  });
+  document.addEventListener('drop', function(e) {
+    if (!hasFiles(e)) return;
+    e.preventDefault();
+    hide();
+    const files = e.dataTransfer.files;
+    if (files && files.length) uploadFiles(files);
+  });
+  window.addEventListener('dragend', hide);
+  window.addEventListener('blur', hide);
 }
 
 function openStorageNodes() {
@@ -3504,8 +4520,8 @@ async function clearDriveBackground() {
 function logout() { fetch('/api/logout', { method: 'POST', headers: CSRF_HEADER }).then(() => location.href = '/login'); }
 
 // ── Version Check ──
-const CURRENT_VERSION = '1.2.2';
-const CURRENT_VERSION_CODE = 122;
+const CURRENT_VERSION = '1.3.0';
+const CURRENT_VERSION_CODE = 130;
 const VERSION_CHECK_INTERVAL = 30 * 60 * 1000; // 30 minutes between auto checks
 
 async function checkVersionUpdate(force = false) {
@@ -3588,15 +4604,49 @@ function applyVersionResult(data, checkedAt) {
 }
 
 // ── Init ──
+function isTypingTarget(target) {
+  if (!target || !target.tagName) return false;
+  const tag = target.tagName.toLowerCase();
+  return tag === 'input' || tag === 'textarea' || tag === 'select' || target.isContentEditable;
+}
+
+document.addEventListener('keydown', function(e) {
+  if (!document.querySelector('.app-bar')) return;
+  if ((e.ctrlKey || e.metaKey) && !e.altKey && String(e.key || '').toLowerCase() === 'a') {
+    if (isTypingTarget(e.target)) return;
+    const preview = document.getElementById('previewOverlay');
+    if (preview && preview.classList.contains('open')) return;
+    if (!document.querySelector('.file-card[data-name], .file-list tr[data-name]')) return;
+    e.preventDefault();
+    toggleSelectAll();
+    return;
+  }
+  if (e.key === '/' && !e.ctrlKey && !e.metaKey && !e.altKey && !isTypingTarget(e.target)) {
+    const input = document.getElementById('fileSearchInput');
+    if (input) {
+      e.preventDefault();
+      input.focus();
+      input.select();
+    }
+  }
+});
+
 document.addEventListener('DOMContentLoaded', () => {
   setView(viewMode);
-  currentPath = decodeURIComponent(new URLSearchParams(location.search).get('path') || '');
+  currentPath = new URLSearchParams(location.search).get('path') || '';
   initDarkMode();
   checkClipboardFromStore();
   updateStorageInfo();
   updateActionBar();
   loadUiSettings();
   checkVersionUpdate();
+  if (document.querySelector('.app-bar')) {
+    loadTransferHistory();
+    ensureTransferUI();
+    ensureToolbarSearch();
+    initGlobalDropUpload();
+    registerDownloadServiceWorker();
+  }
   // Click version info to force re-check
   document.getElementById('versionInfo')?.addEventListener('click', (e) => {
     e.stopPropagation();
@@ -3711,21 +4761,6 @@ function renderSharedPage(folders, files, currentPath, siteTitle, cloudIconUrl =
           <button class="view-toggle-btn" data-view="list" onclick="setView('list')" title="列表视图">
             <span class="material-icons-round">view_list</span>
           </button>
-        </div>
-      </div>
-    </div>
-
-    <div class="action-bar download-only" id="actionBar">
-      <div class="download-progress" id="downloadProgress" aria-live="polite">
-        <span class="material-icons-round">downloading</span>
-        <div class="download-progress-main">
-          <div class="download-progress-top">
-            <span class="download-progress-name" id="downloadProgressName"></span>
-            <span class="download-progress-stats" id="downloadProgressStats"></span>
-          </div>
-          <div class="download-progress-bar">
-            <div class="download-progress-fill" id="downloadProgressFill"></div>
-          </div>
         </div>
       </div>
     </div>
@@ -4326,18 +5361,6 @@ function renderDrivePage(folders, files, currentPath, siteTitle, cloudIconUrl = 
       <button class="action-btn danger" onclick="deleteSelected()" title="删除">
         <span class="material-icons-round">delete_outline</span><span>删除</span>
       </button>
-      <div class="download-progress" id="downloadProgress" aria-live="polite">
-        <span class="material-icons-round">downloading</span>
-        <div class="download-progress-main">
-          <div class="download-progress-top">
-            <span class="download-progress-name" id="downloadProgressName"></span>
-            <span class="download-progress-stats" id="downloadProgressStats"></span>
-          </div>
-          <div class="download-progress-bar">
-            <div class="download-progress-fill" id="downloadProgressFill"></div>
-          </div>
-        </div>
-      </div>
     </div>
 
     ${isEmpty ? `
@@ -4419,9 +5442,16 @@ function renderDrivePage(folders, files, currentPath, siteTitle, cloudIconUrl = 
         <p>或点击选择文件，支持多文件同时上传</p>
       </div>
       <input type="file" id="fileInput" multiple style="display:none" onchange="handleFileInput(event)">
-      <div class="progress-list" id="progressList"></div>
+      <div class="upload-tip">
+        <span class="material-icons-round">bolt</span>
+        <div>
+          <strong>后台上传，不打断浏览</strong>
+          选择或拖入文件后会自动加入「传输中心」，可暂停、继续、取消或重试；关闭此窗口不会中断上传，完成后文件列表会自动刷新。
+        </div>
+      </div>
     </div>
     <div class="modal-footer">
+      <button class="btn-outlined" onclick="openTransferPanel()"><span class="material-icons-round">swap_vert</span> 传输中心</button>
       <button class="btn-outlined" onclick="closeUpload()">关闭</button>
       <button class="fab" style="box-shadow:none" onclick="document.getElementById('fileInput').click()">
         <span class="material-icons-round">folder_open</span> 选择文件
@@ -6870,6 +7900,19 @@ function rangeNotSatisfiableResponse(size, baseHeaders = {}) {
   return new Response('Range Not Satisfiable', { status: 416, headers });
 }
 
+function normalizeEtag(value) {
+  return String(value || '').trim().replace(/^W\//i, '');
+}
+
+// RFC 7233 If-Range: only honor a Range request when the validator still matches.
+// Date-form validators are not supported (we do not emit Last-Modified), so they fall back to a full 200.
+function ifRangeAllowsRange(request, etag) {
+  const ifRange = request.headers.get('If-Range');
+  if (!ifRange) return true;
+  if (!etag) return false;
+  return normalizeEtag(ifRange) === normalizeEtag(etag);
+}
+
 function fileResponseHeaders({ baseHeaders = {}, contentType, filename, size, etag, range }) {
   const headers = new Headers(baseHeaders);
   headers.set('Content-Type', contentType || 'application/octet-stream');
@@ -6877,8 +7920,9 @@ function fileResponseHeaders({ baseHeaders = {}, contentType, filename, size, et
   headers.set('Content-Length', String(range ? range.length : size));
   headers.set('Cache-Control', 'no-transform');
   headers.set('Content-Encoding', 'identity');
+  headers.set('X-Content-Type-Options', 'nosniff');
   if (range) headers.set('Content-Range', `bytes ${range.start}-${range.end}/${size}`);
-  if (filename) headers.set('Content-Disposition', `attachment; filename*=UTF-8''${encodeURIComponent(filename)}`);
+  if (filename) headers.set('Content-Disposition', contentDispositionAttachment(filename));
   if (etag) headers.set('ETag', etag);
   return headers;
 }
@@ -6889,8 +7933,10 @@ function r2RangeOptions(range) {
 
 async function r2ObjectResponse(request, R2, key, meta, options = {}) {
   const size = Math.max(0, Number(meta?.size) || 0);
-  const range = parseByteRange(request.headers.get('Range'), size);
+  const etag = meta?.etag || '';
+  let range = parseByteRange(request.headers.get('Range'), size);
   if (range?.invalid) return rangeNotSatisfiableResponse(size, options.baseHeaders);
+  if (range && !ifRangeAllowsRange(request, etag)) range = null;
   const obj = request.method === 'HEAD' ? null : await R2.get(key, r2RangeOptions(range));
   if (request.method !== 'HEAD' && !obj) return new Response('File not found', { status: 404 });
   const headers = fileResponseHeaders({
@@ -6898,7 +7944,7 @@ async function r2ObjectResponse(request, R2, key, meta, options = {}) {
     contentType: options.contentType || meta?.httpMetadata?.contentType || getMimeType(key),
     filename: options.filename,
     size,
-    etag: meta?.etag,
+    etag,
     range
   });
   return new Response(request.method === 'HEAD' ? null : obj.body, {
@@ -6916,13 +7962,16 @@ async function manifestResponse(request, manifest, env, options = {}) {
     headers.set('Content-Length', '22');
     return new Response('Manifest size mismatch', { status: 500, headers });
   }
-  const range = parseByteRange(request.headers.get('Range'), size);
+  const etag = options.etag || '';
+  let range = parseByteRange(request.headers.get('Range'), size);
   if (range?.invalid) return rangeNotSatisfiableResponse(size, options.baseHeaders);
+  if (range && !ifRangeAllowsRange(request, etag)) range = null;
   const headers = fileResponseHeaders({
     baseHeaders: options.baseHeaders,
     contentType: manifest.contentType || options.contentType,
     filename: options.filename,
     size,
+    etag,
     range
   });
   const body = request.method === 'HEAD' ? null : await streamManifestFile(manifest, env, options.R2, range);
@@ -6943,6 +7992,7 @@ async function storedFileResponse(request, R2, key, env, options = {}) {
       return manifestResponse(request, manifest, env, {
         ...options,
         R2,
+        etag: meta.etag || '',
         contentType: manifest.contentType || options.contentType || getMimeType(key)
       });
     }
@@ -7300,11 +8350,233 @@ async function zipDownloadResponse(env, R2, paths, zipName = 'download.zip') {
   return new Response(stream, {
     headers: {
       'Content-Type': 'application/zip',
-      'Content-Disposition': `attachment; filename*=UTF-8''${encodeURIComponent(safeName.endsWith('.zip') ? safeName : safeName + '.zip')}`,
+      'Content-Disposition': contentDispositionAttachment(safeName.endsWith('.zip') ? safeName : safeName + '.zip'),
       'Cache-Control': 'no-store',
       'X-Content-Type-Options': 'nosniff'
     }
   });
+}
+
+function zipDownloadHeadResponse(zipName = 'download.zip') {
+  const safeName = String(zipName || 'download').replace(/[\\/:*?"<>|]/g, '_');
+  return new Response(null, {
+    status: 200,
+    headers: {
+      'Content-Type': 'application/zip',
+      'Content-Disposition': contentDispositionAttachment(safeName.endsWith('.zip') ? safeName : safeName + '.zip'),
+      'Cache-Control': 'no-store',
+      'X-Content-Type-Options': 'nosniff'
+    }
+  });
+}
+
+// ── Download Accelerator Service Worker ──
+// Served from /sw.js. It lets the browser's native download manager own a large file while the
+// Worker only relays bounded 64 MiB Range requests, keeping every invocation well under the
+// Workers free-tier subrequest limit (a 4.7 GB / 32 MB-part file needs ~150 part reads in total).
+function r2DriveDownloadWorker() {
+  var SW_PREFIX = '/__r2dl';
+  var CHUNK_SIZE = 64 * 1024 * 1024;
+  var ALLOWED_TARGETS = ['/api/download', '/api/share-download'];
+
+  self.addEventListener('install', function () {
+    self.skipWaiting();
+  });
+
+  self.addEventListener('activate', function (event) {
+    event.waitUntil(self.clients.claim());
+  });
+
+  self.addEventListener('message', function (event) {
+    var data = event.data || {};
+    if (data.type === 'PING' && event.ports && event.ports[0]) {
+      event.ports[0].postMessage({ type: 'PONG' });
+    }
+  });
+
+  function parseTarget(raw) {
+    try {
+      var url = new URL(String(raw || ''), self.location.origin);
+      if (url.origin !== self.location.origin) return null;
+      if (ALLOWED_TARGETS.indexOf(url.pathname) === -1) return null;
+      return url;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  function parseRange(header, total) {
+    var raw = String(header || '').trim();
+    if (!raw) return { start: 0, end: total - 1, partial: false };
+    var match = /^bytes=(\d*)-(\d*)$/i.exec(raw);
+    if (!match || (match[1] === '' && match[2] === '')) return { invalid: true };
+    var start;
+    var end;
+    if (match[1] === '') {
+      var suffix = Number(match[2]);
+      if (!Number.isFinite(suffix) || suffix <= 0) return { invalid: true };
+      start = Math.max(0, total - suffix);
+      end = total - 1;
+    } else {
+      start = Number(match[1]);
+      end = match[2] === '' ? total - 1 : Math.min(Number(match[2]), total - 1);
+      if (!Number.isFinite(start) || !Number.isFinite(end) || start > end || start >= total) return { invalid: true };
+    }
+    return { start: start, end: end, partial: true };
+  }
+
+  function normalizeEtag(value) {
+    return String(value || '').trim().replace(/^W\//i, '');
+  }
+
+  async function handleDownload(request) {
+    var reqUrl = new URL(request.url);
+    var target = parseTarget(reqUrl.searchParams.get('u'));
+    if (!target) return new Response('Bad download request', { status: 400, headers: { 'Content-Type': 'text/plain;charset=UTF-8' } });
+
+    var head;
+    try {
+      head = await fetch(target.href, { method: 'HEAD', credentials: 'same-origin', cache: 'no-store' });
+    } catch (_) {
+      return new Response('Download source unreachable', { status: 502, headers: { 'Content-Type': 'text/plain;charset=UTF-8' } });
+    }
+    if (!head.ok) {
+      return new Response('Download unavailable (' + head.status + ')', {
+        status: head.status,
+        headers: { 'Content-Type': 'text/plain;charset=UTF-8', 'Cache-Control': 'no-store' }
+      });
+    }
+
+    var total = Number(head.headers.get('Content-Length') || 0);
+    var supportsRange = String(head.headers.get('Accept-Ranges') || '').toLowerCase() === 'bytes';
+    // Unknown length (e.g. streamed ZIP archives): relay the single response as-is.
+    if (!(total > 0) || !supportsRange) {
+      return await fetch(target.href, { method: 'GET', credentials: 'same-origin', cache: 'no-store' });
+    }
+
+    var etag = head.headers.get('ETag') || '';
+    var rangeHeader = request.headers.get('Range') || '';
+    var ifRange = request.headers.get('If-Range') || '';
+    if (rangeHeader && ifRange && normalizeEtag(ifRange) !== normalizeEtag(etag)) rangeHeader = '';
+
+    var range = parseRange(rangeHeader, total);
+    if (range.invalid) {
+      return new Response('Range Not Satisfiable', {
+        status: 416,
+        headers: { 'Content-Range': 'bytes */' + total, 'Content-Type': 'text/plain;charset=UTF-8' }
+      });
+    }
+
+    var headers = new Headers();
+    headers.set('Content-Type', head.headers.get('Content-Type') || 'application/octet-stream');
+    var disposition = head.headers.get('Content-Disposition');
+    if (disposition) headers.set('Content-Disposition', disposition);
+    headers.set('Accept-Ranges', 'bytes');
+    headers.set('Content-Length', String(range.end - range.start + 1));
+    headers.set('Cache-Control', 'no-store');
+    headers.set('X-Content-Type-Options', 'nosniff');
+    if (etag) headers.set('ETag', etag);
+    if (range.partial) headers.set('Content-Range', 'bytes ' + range.start + '-' + range.end + '/' + total);
+    var status = range.partial ? 206 : 200;
+
+    if (request.method === 'HEAD') return new Response(null, { status: status, headers: headers });
+
+    var start = range.start;
+    var end = range.end;
+    var nextOffset = start;
+    var cancelled = false;
+    var activeReader = null;
+    var activeAbort = null;
+    var chunkRemaining = 0;
+
+    function closeActive() {
+      var reader = activeReader;
+      var abort = activeAbort;
+      activeReader = null;
+      activeAbort = null;
+      if (abort) { try { abort.abort(); } catch (_) {} }
+      if (reader) { try { reader.cancel().catch(function () {}); } catch (_) {} }
+    }
+
+    var stream = new ReadableStream({
+      async pull(controller) {
+        try {
+          while (!cancelled) {
+            if (!activeReader) {
+              if (nextOffset > end) { controller.close(); return; }
+              var chunkStart = nextOffset;
+              var chunkEnd = Math.min(end, chunkStart + CHUNK_SIZE - 1);
+              nextOffset = chunkEnd + 1;
+              activeAbort = new AbortController();
+              var res = await fetch(target.href, {
+                method: 'GET',
+                credentials: 'same-origin',
+                cache: 'no-store',
+                headers: { 'Range': 'bytes=' + chunkStart + '-' + chunkEnd },
+                signal: activeAbort.signal
+              });
+              if (cancelled) { closeActive(); return; }
+              if (res.status !== 206 || !res.body) {
+                if (res.body) { try { res.body.cancel().catch(function () {}); } catch (_) {} }
+                throw new Error('download range request failed: HTTP ' + res.status);
+              }
+              activeReader = res.body.getReader();
+              chunkRemaining = chunkEnd - chunkStart + 1;
+            }
+
+            var result = await activeReader.read();
+            if (cancelled) { closeActive(); return; }
+            if (result.done) {
+              var missing = chunkRemaining;
+              closeActive();
+              if (missing > 0) throw new Error('download chunk ended early (' + missing + ' bytes missing)');
+              continue;
+            }
+            var value = result.value;
+            if (!value || !value.byteLength) continue;
+            var out = value;
+            if (out.byteLength >= chunkRemaining) {
+              if (out.byteLength > chunkRemaining) out = out.subarray(0, chunkRemaining);
+              chunkRemaining = 0;
+              var finished = activeReader;
+              var finishedAbort = activeAbort;
+              activeReader = null;
+              activeAbort = null;
+              controller.enqueue(out);
+              if (finishedAbort) { try { finishedAbort.abort(); } catch (_) {} }
+              if (finished) { try { finished.cancel().catch(function () {}); } catch (_) {} }
+              return;
+            }
+            chunkRemaining -= out.byteLength;
+            controller.enqueue(out);
+            return;
+          }
+        } catch (err) {
+          closeActive();
+          if (!cancelled) controller.error(err);
+        }
+      },
+      cancel() {
+        cancelled = true;
+        closeActive();
+      }
+    });
+
+    return new Response(stream, { status: status, headers: headers });
+  }
+
+  self.addEventListener('fetch', function (event) {
+    var request = event.request;
+    if (request.method !== 'GET' && request.method !== 'HEAD') return;
+    var url;
+    try { url = new URL(request.url); } catch (_) { return; }
+    if (url.origin !== self.location.origin || url.pathname !== SW_PREFIX) return;
+    event.respondWith(handleDownload(request));
+  });
+}
+
+function serviceWorkerSource() {
+  return '(' + r2DriveDownloadWorker.toString() + ')();\n';
 }
 
 function isEditableTextFile(path = '') {
@@ -7374,42 +8646,47 @@ async function resolveManifestParts(manifest, env) {
   });
 }
 
-async function fetchR2PartBytes(R2, part, range) {
+async function openR2PartStream(R2, part, range) {
   if (!R2) throw new Error('missing R2 binding');
   const obj = await R2.get(part.key, r2RangeOptions(range));
-  if (!obj) throw new Error('main part not found');
-  const bytes = new Uint8Array(await obj.arrayBuffer());
-  if (bytes.byteLength !== range.length) {
-    throw new Error(`main part range ended at ${bytes.byteLength}/${range.length} bytes`);
-  }
-  return bytes;
+  if (!obj || !obj.body) throw new Error('main part not found');
+  return {
+    reader: obj.body.getReader(),
+    abort: null
+  };
 }
 
-async function fetchNodePartBytes(part, range) {
+// Opens a ranged stream for one manifest segment on an external storage node.
+// Retries only happen before the first byte is handed to the client, so a retry can never duplicate data.
+async function openNodePartStream(part, range) {
   if (!part.nodeUrl || !part.token) throw new Error('missing node credentials');
   let lastError;
   for (let attempt = 0; attempt < DOWNLOAD_NODE_FETCH_RETRIES; attempt++) {
+    const controller = new AbortController();
     try {
       const res = await fetch(part.nodeUrl.replace(/\/+$/, '') + '/api/node/part?key=' + encodeURIComponent(part.key), {
         headers: {
           'Authorization': 'Bearer ' + part.token,
           'Range': `bytes=${range.start}-${range.end}`
-        }
+        },
+        signal: controller.signal
       });
       if (!res.ok || !res.body) throw new Error(`failed to fetch node part: ${res.status}`);
-      if (res.status !== 206) throw new Error('storage node does not support ranged downloads');
-
+      if (res.status !== 206) {
+        try { await res.body.cancel(); } catch (_) {}
+        throw new Error('storage node does not support ranged downloads');
+      }
       const declaredLength = Number(res.headers.get('Content-Length') || 0);
       if (declaredLength > 0 && declaredLength !== range.length) {
+        try { await res.body.cancel(); } catch (_) {}
         throw new Error(`node part range length mismatch: ${declaredLength}/${range.length}`);
       }
-
-      const bytes = new Uint8Array(await res.arrayBuffer());
-      if (bytes.byteLength !== range.length) {
-        throw new Error(`node part range ended at ${bytes.byteLength}/${range.length} bytes`);
-      }
-      return bytes;
+      return {
+        reader: res.body.getReader(),
+        abort: () => controller.abort()
+      };
     } catch (err) {
+      try { controller.abort(); } catch (_) {}
       lastError = err;
       if (attempt < DOWNLOAD_NODE_FETCH_RETRIES - 1) await delay(250 * (attempt + 1));
     }
@@ -7449,51 +8726,75 @@ function buildManifestSegments(parts, byteRange, segmentSize) {
   return segments;
 }
 
-async function fetchManifestSegmentBytes(R2, part, range) {
+async function openManifestSegmentStream(R2, part, range) {
   if (part.storageType === 'r2' || part.nodeId === MAIN_STORAGE_NODE_ID) {
-    return fetchR2PartBytes(R2, part, range);
+    return openR2PartStream(R2, part, range);
   }
-  return fetchNodePartBytes(part, range);
+  return openNodePartStream(part, range);
 }
 
+// Streams manifest parts straight through without buffering a whole segment in Worker memory.
+// Only one network chunk is held at a time, which keeps memory flat for multi-GB files.
 function concatManifestPartStreams(parts, R2, byteRange = null, segmentSize = DOWNLOAD_RANGE_SIZE_BYTES) {
   const segments = buildManifestSegments(parts, byteRange, segmentSize);
   let cancelled = false;
   let index = 0;
-  let buffer = null;
-  let bufferOffset = 0;
+  let active = null;
+  let remaining = 0;
+
+  function closeActive() {
+    if (!active) return;
+    const current = active;
+    active = null;
+    try { current.abort?.(); } catch (_) {}
+    try { current.reader.cancel().catch(() => {}); } catch (_) {}
+  }
 
   return new ReadableStream({
     async pull(controller) {
       try {
         while (!cancelled) {
-          if (buffer && bufferOffset < buffer.byteLength) {
-            const end = Math.min(buffer.byteLength, bufferOffset + DOWNLOAD_OUTPUT_CHUNK_BYTES);
-            controller.enqueue(buffer.subarray(bufferOffset, end));
-            bufferOffset = end;
-            if (bufferOffset >= buffer.byteLength) {
-              buffer = null;
-              bufferOffset = 0;
+          if (!active) {
+            if (index >= segments.length) {
+              controller.close();
+              return;
             }
+            const segment = segments[index++];
+            remaining = segment.range.length;
+            active = await openManifestSegmentStream(R2, segment.part, segment.range);
+            if (cancelled) { closeActive(); return; }
+          }
+
+          const { done, value } = await active.reader.read();
+          if (cancelled) { closeActive(); return; }
+          if (done) {
+            const missing = remaining;
+            closeActive();
+            if (missing > 0) throw new Error(`manifest part range ended early (${missing} bytes missing)`);
+            continue;
+          }
+          if (!value || value.byteLength === 0) continue;
+
+          if (value.byteLength >= remaining) {
+            const chunk = value.byteLength === remaining ? value : value.subarray(0, remaining);
+            remaining = 0;
+            closeActive();
+            controller.enqueue(chunk);
             return;
           }
 
-          if (index >= segments.length) {
-            controller.close();
-            return;
-          }
-
-          const segment = segments[index++];
-          buffer = await fetchManifestSegmentBytes(R2, segment.part, segment.range);
-          bufferOffset = 0;
+          remaining -= value.byteLength;
+          controller.enqueue(value);
+          return;
         }
       } catch (err) {
+        closeActive();
         controller.error(err);
       }
     },
     cancel() {
       cancelled = true;
-      buffer = null;
+      closeActive();
     }
   });
 }
@@ -7827,6 +9128,18 @@ export default {
     // ── Agent Skill download（公开，内容不含任何密钥）──
     if (path === '/skill.zip') {
       return buildSkillZipResponse(url.origin);
+    }
+
+    // ── Download accelerator Service Worker（公开，不含任何密钥；仅代理同源下载接口）──
+    if (path === '/sw.js' && (request.method === 'GET' || request.method === 'HEAD')) {
+      return new Response(request.method === 'HEAD' ? null : serviceWorkerSource(), {
+        headers: {
+          'Content-Type': 'application/javascript; charset=utf-8',
+          'Cache-Control': 'no-cache, no-store, must-revalidate',
+          'Service-Worker-Allowed': '/',
+          'X-Content-Type-Options': 'nosniff'
+        }
+      });
     }
 
     // ── Agent API v1（X-API-Key 认证 + 范围/权限校验）──
@@ -8375,8 +9688,10 @@ export default {
       if (!filePath) return new Response('Missing path', { status: 400 });
       const clean = assertVirtualPath(filePath);
       if (await getFolderEntry(env, clean)) {
-        // Folder download: stream as ZIP archive
-        return zipDownloadResponse(env, R2, [clean], virtualPathName(clean) || 'folder');
+        // Folder download: stream as ZIP archive (HEAD only reports attachment headers)
+        const zipName = virtualPathName(clean) || 'download';
+        if (request.method === 'HEAD') return zipDownloadHeadResponse(zipName);
+        return zipDownloadResponse(env, R2, [clean], zipName);
       }
       return storedVirtualFileResponse(request, R2, filePath, env);
     }

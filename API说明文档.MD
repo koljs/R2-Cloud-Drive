@@ -51,6 +51,12 @@
 }
 ```
 
+### 浏览器内部辅助路由（v1.3.0）
+
+- `GET /sw.js`：返回下载加速 Service Worker 脚本，仅用于网页端大文件原生下载（同一域名下 `scope: '/'`）。客户端/脚本调用方无需使用。
+- `GET /__r2dl?u=<urlencoded 同源下载地址>`：由 Service Worker 内部拦截，仅允许 `/api/download` 与 `/api/share-download` 两个目标；直接访问该路径不会命中 Service Worker，返回 404 属预期。
+- `/api/download` 与 `/api/share-download` 的 `HEAD` 现在会返回完整的 `Content-Length` / `Accept-Ranges` / `Content-Disposition` / `ETag`，便于客户端预检。
+
 ---
 
 ## 2. 认证 API
